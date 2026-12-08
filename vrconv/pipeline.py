@@ -60,7 +60,12 @@ class Converter:
         self.cfg = cfg
         self.dev = "cuda" if torch.cuda.is_available() else "cpu"
         if self.dev == "cpu":
-            print("AVISO: CUDA indisponivel, rodando na CPU (muito lento).")
+            print(f"AVISO: CUDA indisponivel (torch {torch.__version__}), rodando na CPU (MUITO lento).")
+            if "+cpu" in torch.__version__ and os.name == "nt":
+                raise SystemExit("O PyTorch instalado e a versao sem CUDA. Rode:\n  .venv\\Scripts\\pip install --force-reinstall "
+                                 "torch torchvision --index-url https://download.pytorch.org/whl/cu128")
+        else:
+            print(f"GPU: {torch.cuda.get_device_name(0)} | torch {torch.__version__}")
         self.dt = torch.float16 if self.dev == "cuda" else torch.float32
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
