@@ -105,22 +105,26 @@ class Converter:
         dh = _even(dw * self.info.h / self.info.w)
         p = os.path.join(self.cache, "depth.npy")
         meta_p = os.path.join(self.cache, "depth.json")
+        step, m, sub = self.step, self.m, self.sub_scenes
         key = {"encoder": c.encoder, "dw": dw, "iw": c.depth_infer_width, "frames": n,
-               "scenes": len(scenes), "input_size": c.input_size}
+               "scenes": len(scenes), "input_size": c.input_size, "step": step}
         if (_load_json(meta_p) or {}).get("key") == key and os.path.isfile(p):
             return np.load(p, mmap_mode="r")
-        print(f"[2/4] Profundidade (Video Depth Anything {c.encoder}, {dw}x{dh} em cache)...")
+        dfps = float(self.info.fps) / step
+        print(f"[2/4] Profundidade (Video Depth Anything {c.encoder}, {dw}x{dh}, {dfps:.2f} fps"
+              f"{' (1 a cada ' + str(step) + ' frames, interpolado no render)' if step > 1 else ''})...")
         vda = VDA(c.vda_repo, c.encoder, c.vda_ckpt, c.input_size, self.dev, c.fp32)
-        out = np.lib.format.open_memmap(p, mode="w+", dtype=np.float16, shape=(n, dh, dw))
+        out = np.lib.format.open_memmap(p, mode="w+", dtype=np.float16, shape=(m, dh, dw))
         iw = min(c.depth_infer_width, self.info.w)
         ih = _even(iw * self.info.h / self.info.w)
-        wr = SceneDepthWriter(vda, out, scenes, float(self.info.fps), c.depth_chunk, c.depth_overlap)
+        wr = SceneDepthWriter(vda, out, sub, dfps, c.depth_chunk, c.depth_overlap)
         t0 = time.time()
-        for f in tqdm(Reader(c.input, iw, ih, self.info.fps, hwaccel=c.hwaccel, prefetch=64, limit=c.max_frames),
-                      total=n, unit="f", leave=False):
+        for f in tqdm(Reader(c.input, iw, ih, self.info.fps, hwaccel=c.hwaccel, prefetch=64,
+                             limit=c.max_frames, every=step), total=m, unit="f", leave=False):
             wr.push(f)
         wr.close()
-        print(f"      {n / max(time.time() - t0, 1e-6):.1f} fps")
+        dt = max(time.time() - t0, 1e-6)
+        print(f"      {m / dt:.1f} fps de profundidade ({n / dt:.1f} fps do video)")
         del vda, out
         torch.cuda.empty_cache()
         _save_json(meta_p, {"key": key})
@@ -131,7 +135,8 @@ class Converter:
         c = self.cfg
         bg_dir = os.path.join(self.cache, "bg")
         os.makedirs(bg_dir, exist_ok=True)
-        tag = f"{g.cw}x{g.ch}_{g.fw}_{c.sd_seed}_{hashlib.md5(f"{c.sd_model}|{c.sd_prompt}|{c.sd_negative}|{c.sd_lightning}|{c.sd_steps}".encode()).hexdigest()[:8]}"
+        h = hashlib.md5(f"{c.sd_model}|{c.sd_prompt}|{c.sd_negative}|{c.sd_lightning}|{c.sd_steps}".encode())
+        tag = f"{g.cw}x{g.ch}_{g.fw}_{c.sd_seed}_{h.hexdigest()[:8]}"
         todo = [i for i in range(len(scenes))
                 if not os.path.isfile(os.path.join(bg_dir, f"{tag}_{i:05d}_disp.npy"))]
         if not todo:
@@ -147,7 +152,7 @@ class Converter:
             k = (s + e) // 2
             fr = grab_frame(c.input, k / fps, g.fw, g.fh)
             f = torch.from_numpy(fr.copy()).to(self.dev).permute(2, 0, 1).float() / 255
-            d = self._disp(raw, k, ranges[i], f)
+            d = self._disp(raw, k, i, f)
             bg = sd.generate(f, d, g, c.sd_prompt, c.sd_negative, c.sd_seed + i)
             Image.fromarray((bg * 255).round().byte().permute(1, 2, 0).cpu().numpy()).save(
                 os.path.join(bg_dir, f"{tag}_{i:05d}.png"))
@@ -169,7 +174,7 @@ class Converter:
             bd = F.interpolate(bd[None, None], size=(g.ch, g.cw), mode="bilinear", align_corners=False)[0, 0]
             fr = torch.from_numpy(img.copy()).to(self.dev).permute(2, 0, 1).float()[
                 :, g.y0:g.y0 + g.fh, g.x0:g.x0 + g.fw] / 255
-            fd = self._disp(raw, k, ranges[i], fr)
+            fd = self._disp(raw, k, i, fr)
             bd = cv.align_disp(bd, fd, g)
             np.save(os.path.join(bg_dir, f"{tag}_{i:05d}_disp.npy"),
                     F.interpolate(bd[None, None], scale_factor=0.25, mode="area")[0, 0].half().cpu().numpy())
@@ -178,9 +183,39 @@ class Converter:
         return bg_dir, tag
 
     # ---------------------------------------------------------------- utilitarios
-    def _disp(self, raw, i, rng, frame_hi):
-        a, b = rng
-        d = torch.from_numpy(np.asarray(raw[i], dtype=np.float32)).to(self.dev)
+    def _plan_depth(self, scenes, n):
+        """Profundidade a no maximo --depth-fps: 1 a cada `step` frames, interpolada no render."""
+        fps = float(self.info.fps)
+        self.step = max(1, int(np.ceil(fps / self.cfg.depth_fps - 1e-6))) if self.cfg.depth_fps > 0 else 1
+        st = self.step
+        self.m = (n + st - 1) // st
+        self.scene_sub = []          # por cena original: (a, b) no indice reduzido
+        subs = []
+        for s, e in scenes:
+            a, b = -(-s // st), min(-(-e // st), self.m)
+            if b <= a:               # cena mais curta que o passo: usa o slot mais proximo
+                a = min(a, self.m - 1)
+                b = a + 1
+            elif not subs or a >= subs[-1][1]:
+                subs.append((a, b))
+            self.scene_sub.append((a, b))
+        self.sub_scenes = subs
+
+    def _raw_at(self, raw, i, si):
+        a, b = self.scene_sub[si]
+        t = i / self.step
+        lo = int(t)
+        w = t - lo
+        i0 = min(max(lo, a), b - 1)
+        i1 = min(max(lo + 1, a), b - 1)
+        d0 = np.asarray(raw[i0], dtype=np.float32)
+        if w < 1e-3 or i1 == i0:
+            return d0
+        return d0 * (1 - w) + np.asarray(raw[i1], dtype=np.float32) * w
+
+    def _disp(self, raw, i, si, frame_hi):
+        a, b = self.ranges[si]
+        d = torch.from_numpy(self._raw_at(raw, i, si)).to(self.dev)
         d = ((d - a) / (b - a)).clamp(0, 1) ** self.cfg.depth_curve
         return guided_upsample(d, frame_hi, frame_hi.shape[1:]).clamp(0, 1)
 
@@ -188,8 +223,12 @@ class Converter:
     def run(self):
         c = self.cfg
         scenes, n = self.scenes()
+        self._plan_depth(scenes, n)
         raw = self.depth(scenes, n)
-        ranges = scene_ranges(raw, scenes)
+        sub_r = scene_ranges(raw, self.sub_scenes)
+        starts_sub = [a for a, _ in self.sub_scenes]
+        self.ranges = [sub_r[max(0, bisect.bisect_right(starts_sub, a) - 1)] for a, _ in self.scene_sub]
+        ranges = self.ranges
         starts = [s for s, _ in scenes]
 
         g = cv.Geometry.build(self.info.w, self.info.h, c.src_fov, c.canvas_fov, c.eye_res, c.mode,
@@ -207,7 +246,8 @@ class Converter:
         ow, oh = (ew * 2, eh) if c.mode == "180" else (ew, eh * 2)
         print(f"[4/4] Render VR{c.mode} {ow}x{oh} -> {c.output}")
         wr = Writer(c.output, ow, oh, self.info.fps, c.input if self.info.has_audio else None,
-                    c.ten_bit, c.cq, c.nvenc_preset, c.maxrate, c.mode, c.codec)
+                    c.ten_bit, c.cq, c.nvenc_preset, c.maxrate, c.mode, c.codec,
+                    duration=c.max_frames / float(self.info.fps) if c.max_frames else 0.0)
         max_disp = c.divergence / 100.0 * g.fw
         total = min(n, c.max_frames) if c.max_frames else n
 
@@ -222,7 +262,7 @@ class Converter:
                 f = torch.from_numpy(fr.copy()).to(self.dev, non_blocking=True).permute(2, 0, 1).to(self.dt) / 255
                 f = F.interpolate(f[None], size=(g.fh, g.fw), mode="bicubic", align_corners=False,
                                   antialias=g.fw < self.info.w)[0].clamp(0, 1)
-                d = self._disp(raw, min(i, n - 1), ranges[si], f).to(self.dt)
+                d = self._disp(raw, min(i, n - 1), si, f).to(self.dt)
 
                 if c.outpaint == "sd":
                     if si != cur_scene:
@@ -245,6 +285,10 @@ class Converter:
                 out = compose(proj(eyes.to(self.dt)), c.mode)
                 wr.write(rgb_to_yuv420(out, c.ten_bit))
         code = wr.close()
+        if code == 0 and c.output.lower().endswith((".mp4", ".mov")):
+            from .spatial import inject
+            ok = inject(c.output, c.mode)
+            print(f"Metadados esfericos VR{c.mode} {'gravados' if ok else 'NAO gravados (formato inesperado)'}")
         dt = time.time() - t0
         print(f"Pronto: {total} frames em {dt:.0f} s ({total / max(dt, 1e-6):.1f} fps). ffmpeg={code}")
         _save_json(os.path.join(self.cache, "last_render.json"), asdict(c))

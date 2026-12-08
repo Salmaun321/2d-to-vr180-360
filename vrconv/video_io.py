@@ -56,15 +56,21 @@ class Reader:
     """Frames RGB uint8 (H,W,3) em uma thread de leitura com fila."""
 
     def __init__(self, path: str, w: int, h: int, fps: Fraction, hwaccel: bool = True,
-                 gray: bool = False, prefetch: int = 8, limit: int = 0):
+                 gray: bool = False, prefetch: int = 8, limit: int = 0, every: int = 1):
         self.w, self.h = w, h
         self.c = 1 if gray else 3
         cmd = [need("ffmpeg"), "-v", "error", "-nostdin"]
         if hwaccel:
             cmd += ["-hwaccel", "cuda"]
-        vf = f"fps={fps.numerator}/{fps.denominator},scale={w}:{h}:flags=area"
+        vf = f"fps={fps.numerator}/{fps.denominator}"
+        if every > 1:  # so 1 a cada N frames (ex.: profundidade a 30 fps num video de 60)
+            vf += f",select=not(mod(n\\,{every}))"
+            limit = -(-limit // every) if limit else 0
+        vf += f",scale={w}:{h}:flags=area"
         cmd += ["-i", path, "-map", "0:v:0", "-vf", vf, "-f", "rawvideo",
                 "-pix_fmt", "gray" if gray else "rgb24"]
+        if every > 1:
+            cmd += ["-fps_mode", "passthrough"]
         if limit:
             cmd += ["-frames:v", str(limit)]
         cmd.append("-")
@@ -113,12 +119,15 @@ class Writer:
     """Pipe para o ffmpeg com hevc_nvenc. Copia o audio do arquivo original."""
 
     def __init__(self, path: str, w: int, h: int, fps: Fraction, src: str | None, ten_bit: bool,
-                 cq: int, preset: str, maxrate_mbps: int, mode: str, codec: str = "hevc_nvenc", prefetch: int = 4):
+                 cq: int, preset: str, maxrate_mbps: int, mode: str, codec: str = "hevc_nvenc", prefetch: int = 4,
+                 duration: float = 0.0):
         pix = "p010le" if ten_bit else "yuv420p"
         cmd = [need("ffmpeg"), "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", pix,
                "-s", f"{w}x{h}", "-r", f"{fps.numerator}/{fps.denominator}", "-i", "-"]
         if src:
-            cmd += ["-i", src, "-map", "0:v", "-map", "1:a?", "-c:a", "copy", "-shortest"]
+            if duration:  # preview: corta o audio no tamanho do video
+                cmd += ["-t", f"{duration:.3f}"]
+            cmd += ["-i", src, "-map", "0:v", "-map", "1:a?", "-c:a", "copy"]
         if codec == "hevc_nvenc":
             cmd += ["-c:v", codec, "-preset", preset, "-tune", "hq", "-rc", "vbr", "-cq", str(cq),
                     "-b:v", "0", "-maxrate", f"{maxrate_mbps}M", "-bufsize", f"{maxrate_mbps * 2}M",

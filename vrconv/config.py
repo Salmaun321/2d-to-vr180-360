@@ -32,6 +32,7 @@ class Config:
     fp32: bool = False
     depth_width: int = 512            # resolucao guardada no cache
     depth_infer_width: int = 960      # resolucao dos frames entregues ao VDA
+    depth_fps: float = 30.0           # teto de fps da profundidade (0 = todos os frames)
     depth_chunk: int = 96
     depth_overlap: int = 16
     scene_threshold: float = 0.35
@@ -82,6 +83,7 @@ def parse(argv=None) -> Config:
     a("--fp32", action="store_true")
     a("--depth-width", type=int, default=d.depth_width)
     a("--depth-infer-width", type=int, default=d.depth_infer_width)
+    a("--depth-fps", type=float, default=d.depth_fps, help="teto de fps da profundidade; o resto e interpolado (0 = todos)")
     a("--depth-chunk", type=int, default=d.depth_chunk)
     a("--depth-overlap", type=int, default=d.depth_overlap)
     a("--scene-threshold", type=float, default=d.scene_threshold)
