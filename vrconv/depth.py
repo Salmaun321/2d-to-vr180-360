@@ -22,6 +22,28 @@ CONFIGS = {
 }
 
 
+def _sdpa_attention(self, x, attn_bias=None):
+    """Atencao do DINOv2 via scaled_dot_product_attention (Flash/mem-efficient do PyTorch).
+    Sem xFormers, o VDA monta a matriz de atencao inteira (32 frames x 16 cabecas x ~2400^2):
+    ~6 GB por camada, estoura a VRAM e o Windows passa a usar a RAM pelo PCIe (~50x mais lento)."""
+    assert attn_bias is None
+    B, N, C = x.shape
+    qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, C // self.num_heads).permute(2, 0, 3, 1, 4)
+    x = F.scaled_dot_product_attention(qkv[0], qkv[1], qkv[2])
+    return self.proj_drop(self.proj(x.transpose(1, 2).reshape(B, N, C)))
+
+
+def _patch_vda():
+    import logging
+    logging.getLogger("dinov2").setLevel(logging.ERROR)  # "xFormers not available"
+    from video_depth_anything.dinov2_layers import attention as att
+    import video_depth_anything.video_depth as vd
+    if not getattr(att, "XFORMERS_AVAILABLE", False):
+        att.Attention.forward = _sdpa_attention
+        att.MemEffAttention.forward = _sdpa_attention
+    vd.tqdm = lambda it, *a, **k: it  # esconde a barra interna do VDA
+
+
 class VDA:
     def __init__(self, repo: str, encoder: str = "vitl", ckpt: str | None = None,
                  input_size: int = 518, device: str = "cuda", fp32: bool = False):
@@ -29,7 +51,10 @@ class VDA:
         if repo not in sys.path:
             sys.path.insert(0, repo)
         try:
+            import logging
+            logging.getLogger("dinov2").setLevel(logging.ERROR)
             from video_depth_anything.video_depth import VideoDepthAnything
+            _patch_vda()
         except ModuleNotFoundError as e:
             if e.name and e.name.split(".")[0] in ("video_depth_anything", "utils"):
                 raise SystemExit(f"Nao achei o Video-Depth-Anything em '{repo}'. Rode install.bat. ({e})")
