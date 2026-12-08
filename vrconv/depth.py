@@ -30,8 +30,10 @@ class VDA:
             sys.path.insert(0, repo)
         try:
             from video_depth_anything.video_depth import VideoDepthAnything
-        except ImportError as e:
-            raise SystemExit(f"Nao achei o Video-Depth-Anything em '{repo}'. Rode install.bat. ({e})")
+        except ModuleNotFoundError as e:
+            if e.name and e.name.split(".")[0] in ("video_depth_anything", "utils"):
+                raise SystemExit(f"Nao achei o Video-Depth-Anything em '{repo}'. Rode install.bat. ({e})")
+            raise SystemExit(f"Falta o pacote Python '{e.name}'. Rode: .venv\\Scripts\\pip install {e.name}")
         ckpt = ckpt or os.path.join(repo, "checkpoints", f"video_depth_anything_{encoder}.pth")
         if not os.path.isfile(ckpt):
             raise SystemExit(f"Checkpoint nao encontrado: {ckpt}")

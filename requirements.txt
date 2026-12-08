@@ -4,6 +4,7 @@ tqdm
 pillow
 opencv-python
 einops
+easydict
 imageio
 matplotlib
 # outpaint SD (--outpaint sd)
