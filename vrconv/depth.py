@@ -51,9 +51,12 @@ class VDA:
         if repo not in sys.path:
             sys.path.insert(0, repo)
         try:
+            import contextlib
+            import io
             import logging
             logging.getLogger("dinov2").setLevel(logging.ERROR)
-            from video_depth_anything.video_depth import VideoDepthAnything
+            with contextlib.redirect_stdout(io.StringIO()):  # o VDA faz print("xFormers not available")
+                from video_depth_anything.video_depth import VideoDepthAnything
             _patch_vda()
         except ModuleNotFoundError as e:
             if e.name and e.name.split(".")[0] in ("video_depth_anything", "utils"):

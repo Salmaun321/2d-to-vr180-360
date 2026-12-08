@@ -56,7 +56,7 @@ class Reader:
     """Frames RGB uint8 (H,W,3) em uma thread de leitura com fila."""
 
     def __init__(self, path: str, w: int, h: int, fps: Fraction, hwaccel: bool = True,
-                 gray: bool = False, prefetch: int = 8):
+                 gray: bool = False, prefetch: int = 8, limit: int = 0):
         self.w, self.h = w, h
         self.c = 1 if gray else 3
         cmd = [need("ffmpeg"), "-v", "error", "-nostdin"]
@@ -64,7 +64,10 @@ class Reader:
             cmd += ["-hwaccel", "cuda"]
         vf = f"fps={fps.numerator}/{fps.denominator},scale={w}:{h}:flags=area"
         cmd += ["-i", path, "-map", "0:v:0", "-vf", vf, "-f", "rawvideo",
-                "-pix_fmt", "gray" if gray else "rgb24", "-"]
+                "-pix_fmt", "gray" if gray else "rgb24"]
+        if limit:
+            cmd += ["-frames:v", str(limit)]
+        cmd.append("-")
         self.p = subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=w * h * self.c * 4)
         self.q: queue.Queue = queue.Queue(prefetch)
         self.t = threading.Thread(target=self._run, daemon=True)

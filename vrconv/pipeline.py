@@ -79,13 +79,14 @@ class Converter:
     def scenes(self):
         p = os.path.join(self.cache, "scenes.json")
         key = {"src": os.path.abspath(self.cfg.input), "size": os.path.getsize(self.cfg.input),
-               "thr": self.cfg.scene_threshold}
+               "thr": self.cfg.scene_threshold, "limit": self.cfg.max_frames}
         old = _load_json(p)
         if old and old.get("key") == key:
             return [tuple(s) for s in old["scenes"]], old["frames"]
         print("[1/4] Detectando cortes de cena...")
-        r = Reader(self.cfg.input, 64, 36, self.info.fps, hwaccel=self.cfg.hwaccel, gray=True, prefetch=256)
-        sc, n = detect(tqdm(r, total=self.info.frames, unit="f", leave=False),
+        r = Reader(self.cfg.input, 64, 36, self.info.fps, hwaccel=self.cfg.hwaccel, gray=True, prefetch=256,
+                   limit=self.cfg.max_frames)
+        sc, n = detect(tqdm(r, total=self.cfg.max_frames or self.info.frames, unit="f", leave=False),
                        self.cfg.scene_threshold, self.cfg.scene_min_len)
         if self.cfg.sd_max_scene > 0:  # cenas longas viram varias (um fundo SD a cada N frames)
             out = []
@@ -115,7 +116,7 @@ class Converter:
         ih = _even(iw * self.info.h / self.info.w)
         wr = SceneDepthWriter(vda, out, scenes, float(self.info.fps), c.depth_chunk, c.depth_overlap)
         t0 = time.time()
-        for f in tqdm(Reader(c.input, iw, ih, self.info.fps, hwaccel=c.hwaccel, prefetch=64),
+        for f in tqdm(Reader(c.input, iw, ih, self.info.fps, hwaccel=c.hwaccel, prefetch=64, limit=c.max_frames),
                       total=n, unit="f", leave=False):
             wr.push(f)
         wr.close()
@@ -212,7 +213,7 @@ class Converter:
 
         cur_scene, bg, bg_disp = -1, None, None
         t0 = time.time()
-        rd = Reader(c.input, self.info.w, self.info.h, self.info.fps, hwaccel=c.hwaccel)
+        rd = Reader(c.input, self.info.w, self.info.h, self.info.fps, hwaccel=c.hwaccel, limit=c.max_frames)
         with torch.inference_mode():
             for i, fr in enumerate(tqdm(rd, total=total, unit="f")):
                 if i >= total:
