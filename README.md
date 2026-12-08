@@ -1,0 +1,94 @@
+# 2D → VR180 / VR360
+
+Converte vídeos 2D comuns em vídeo **estéreo VR180** (lado a lado) ou **VR360** (em cima/embaixo), offline, otimizado para **Windows 11 + RTX 4090**.
+
+```
+vídeo 2D ─► cortes de cena ─► Video Depth Anything (por cena, em blocos alinhados) ─► cache de profundidade
+        ─► canvas ampliado (frame no centro + periferia: ambiente ou SDXL por cena)
+        ─► DIBR com z-buffer (porte do depth3d) ─► projeção equiretangular ─► NVENC HEVC
+```
+
+O DIBR é o mesmo algoritmo do [depth3d](https://github.com/Salmaun321/depth3d) (`kWarp`/`kFill`), portado para PyTorch: z-buffer por chave profundidade|deslocamento, amostragem sub-pixel, oclusões preenchidas pelo lado do fundo com desfoque vertical e correção do contorno escuro. O upsample guiado da profundidade é o `kUpsample`.
+
+## Instalação
+
+Pré-requisitos: **Python 3.12**, **git** e **ffmpeg** com NVENC no PATH (`winget install Gyan.FFmpeg`).
+
+```
+install.bat
+```
+
+O script cria `.venv`, instala PyTorch CUDA 12.8, clona o Video-Depth-Anything em `third_party/` e baixa os checkpoints Large e Small.
+
+## Uso
+
+Arraste o vídeo sobre um dos `.bat`:
+
+| Arquivo | O que faz |
+|---|---|
+| `preview_10s.bat` | VR180, só os primeiros 300 frames: use para calibrar |
+| `convert_vr180.bat` | VR180 5760x2880, periferia ambiente (sem IA) |
+| `convert_vr180_sd.bat` | VR180 com periferia gerada pelo SDXL (um fundo por cena) |
+| `convert_vr360.bat` | VR360 4096x4096 em cima/embaixo (experimental) |
+
+Ou pela linha de comando:
+
+```
+.venv\Scripts\activate
+python -m vrconv filme.mkv --mode 180 --divergence 3 --src-fov 90 --canvas-fov 130
+```
+
+A saída se chama `filme_180_LR.mp4` / `filme_360_TB.mp4`. DeoVR, HereSphere, Skybox e o player do Pico reconhecem o formato pelo nome. Em `.mkv` também é gravado `stereo_mode`.
+
+### Opções principais
+
+| Opção | Padrão | Efeito |
+|---|---|---|
+| `--mode 180\|360` | 180 | Formato de saída |
+| `--eye-res` | 2880 | Altura por olho. 180: 2×N × N; 360: 2N × 2N |
+| `--src-fov` | 90 | Quantos graus o vídeo original ocupa. Maior = "tela" maior |
+| `--canvas-fov` | 130 | Até onde vai a periferia gerada. Fora disso, escurece suavemente |
+| `--outpaint none\|ambient\|sd` | ambient | Periferia preta, ambiente (bordas esticadas e desfocadas) ou SDXL |
+| `--divergence` | 3.0 | Força 3D: paralaxe máxima em % da largura do frame |
+| `--convergence` | 0.0 | 0 = fundo no infinito. Em VR, deixe 0 (valores >0 jogam o fundo "além do infinito" e cansam a vista) |
+| `--depth-curve` | 1.0 | <1 realça o fundo, >1 realça o primeiro plano |
+| `--encoder vits\|vitl` | vitl | Modelo de profundidade |
+| `--10bit` | | HEVC Main10 |
+| `--cq` / `--maxrate` | 20 / 150 | Qualidade NVENC (menor cq = melhor) / teto em Mbps |
+| `--max-frames N` | | Renderiza só os N primeiros frames |
+| `--sd-lightning` | | LoRA SDXL-Lightning (8 passos); experimental com o modelo de inpainting |
+| `--sd-prompt` | | Descreve o cenário para ajudar o SD |
+| `--sd-max-scene N` | 0 | Gera um fundo novo a cada N frames em cenas longas |
+
+## Cache: ajustar sem recalcular
+
+Tudo fica em `filme_180_LR.vrcache/`:
+
+- `scenes.json`: cortes de cena;
+- `depth.npy`: profundidade de todos os frames (float16, 512 px de largura). Um filme de 2 h ocupa ~50 GB; use `--depth-width 384` para ~28 GB;
+- `bg/`: fundos do SD e suas profundidades.
+
+Mudou força 3D, FOV, resolução, outpaint ou 180/360? Só o render roda de novo. Para reaproveitar o cache com outro nome de saída, use `--cache pasta`.
+
+## Desempenho esperado (4090, 1080p → VR180 5760x2880)
+
+- **Profundidade** (passada única, Large): da ordem de dezenas de fps. A Small é ~3× mais rápida.
+- **Render:** limitado pelo DIBR + projeção em ~4K de canvas e pelo pipe para o ffmpeg. Tipicamente perto do tempo real ou um pouco abaixo.
+- **SD:** ~2–4 s por cena (20 passos, ~1,5 MP). Um filme com 1.500 cenas leva ~1 h a mais.
+
+Os números reais dependem do vídeo; rode `preview_10s.bat` e veja o fps no fim.
+
+## Limitações
+
+- **Fundo SD parado:** em travellings longos, o fundo da cena não acompanha a câmera. Use `--sd-max-scene 120` ou `--outpaint ambient`.
+- **VR360:** a parte de trás é só uma luz ambiente escura. Um vídeo 2D não tem informação para 360° de verdade.
+- **Metadados esféricos:** só pelo nome do arquivo (e `stereo_mode` no MKV). Para o YouTube, injete com o Spatial Media Metadata Injector.
+- **VFR:** vídeos com taxa de quadros variável são convertidos para a taxa média.
+
+## Testes
+
+```
+python -m pytest -q tests
+```
+
+Rodam na CPU (inclusive um teste ponta a ponta com VDA falso e libx265). O CI roda os mesmos testes.

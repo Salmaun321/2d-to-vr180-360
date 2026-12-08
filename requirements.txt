@@ -1,0 +1,15 @@
+# torch/torchvision com CUDA vem do install.bat (indice cu128)
+numpy>=1.26
+tqdm
+pillow
+opencv-python
+einops
+imageio
+matplotlib
+# outpaint SD (--outpaint sd)
+diffusers>=0.31
+transformers>=4.44
+accelerate
+safetensors
+huggingface_hub
+peft
