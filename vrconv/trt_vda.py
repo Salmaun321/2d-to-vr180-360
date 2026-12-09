@@ -97,6 +97,24 @@ def build_engine(model, x: torch.Tensor, onnx_path: str, engine_path: str, works
     cfg = builder.create_builder_config()
     if weak:
         cfg.set_flag(trt.BuilderFlag.FP16)
+        # O DINOv2-L tem ativacoes enormes no fluxo residual: em FP16 as somas estouram (inf -> NaN).
+        # Mantem somas/normalizacoes/softmax/reducoes em FP32 (como o autocast do PyTorch);
+        # so as multiplicacoes de matriz e convolucoes ficam em FP16.
+        keep = {trt.LayerType.ELEMENTWISE, trt.LayerType.NORMALIZATION, trt.LayerType.SOFTMAX,
+                trt.LayerType.REDUCE, trt.LayerType.UNARY}
+        n = 0
+        for i in range(network.num_layers):
+            layer = network.get_layer(i)
+            if layer.type not in keep or layer.num_outputs == 0:
+                continue
+            if layer.get_output(0).dtype not in (trt.float32, trt.float16):   # ops de forma (int) ficam como estao
+                continue
+            layer.precision = trt.float32
+            for j in range(layer.num_outputs):
+                layer.set_output_type(j, trt.float32)
+            n += 1
+        cfg.set_flag(trt.BuilderFlag.OBEY_PRECISION_CONSTRAINTS)
+        print(f"      TensorRT: {n} camadas mantidas em FP32 (somas/normalizacoes)")
     cfg.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, workspace_gb << 30)
     ser = builder.build_serialized_network(network, cfg)
     if ser is None:
@@ -130,6 +148,8 @@ def attach(model, engine_dir: str, tag: str, check_tol: float = 0.03):
                 with torch.autocast("cuda", enabled=False):
                     ref = torch_forward(x.float()).float()
                 out = runner(x)
+                if not torch.isfinite(out).all():
+                    raise RuntimeError("engine gerou NaN/inf")
                 err = ((out - ref).abs().mean() / (ref.abs().mean() + 1e-6)).item()
                 if not err < check_tol:
                     raise RuntimeError(f"saida diverge do PyTorch (erro relativo {err:.3f})")
@@ -141,6 +161,13 @@ def attach(model, engine_dir: str, tag: str, check_tol: float = 0.03):
                 state["failed"] = True
                 torch.cuda.empty_cache()
                 return torch_forward(x)
-        return state["runner"](x)
+        out = state["runner"](x)
+        if not torch.isfinite(out).all():   # estouro numerico nesta janela: refaz no PyTorch
+            state["bad"] = state.get("bad", 0) + 1
+            if state["bad"] >= 3:
+                print("AVISO: TensorRT gerou valores invalidos 3 vezes; desligado, seguindo no PyTorch.")
+                state["failed"] = True
+            return torch_forward(x)
+        return out
 
     model.forward = forward

@@ -94,6 +94,8 @@ def align_to_frame(bg_disp: torch.Tensor, frame_disp_eq: torch.Tensor, frame_mas
     b = frame_disp_eq[sel].float()
     A = torch.stack((a, torch.ones_like(a)), 1)
     sol = torch.linalg.lstsq(A, b.unsqueeze(1)).solution.flatten()
+    if not torch.isfinite(sol).all():
+        return bg_disp
     return (bg_disp.float() * sol[0].clamp(0.2, 5.0) + sol[1]).clamp(0, 1)
 
 
@@ -133,3 +135,102 @@ class BgEyes:
         b = kfs[j + 1]
         t = (i - a) / (b - a)
         return self.eyes(si, a) * (1 - t) + self.eyes(si, b) * t
+
+
+class TwoStage:
+    """Gera um quadro-chave da periferia em duas passadas do gerador:
+
+    1. plano largo (--canvas-fov, 130 graus): o FLUX trabalha numa imagem "normal", sem a distorcao
+       do equiretangular, e e onde a qualidade e melhor;
+    2. esse plano e projetado no equiretangular, e uma 2a passada preenche so o que falta da esfera
+       (laterais alem de 65 graus, ceu e chao), ja com muito contexto em volta.
+
+    A cadeia img2img (quadro-chave anterior como ponto de partida) recomeca do zero quando o frame
+    muda muito (corte, fade, movimento brusco) ou quando o anterior era escuro demais; frames quase
+    pretos (inicio/fim de fade) nao vao para o gerador.
+    """
+
+    def __init__(self, mode: str, gw: int, gh: int, src_fov: float, canvas_fov: float, aspect: float,
+                 mp: float, multiple: int, device):
+        self.dev = device
+        self.gw, self.gh = gw, gh
+        canvas_fov = max(canvas_fov, src_fov + 10)
+        # plano: mesma area de pixels que o equiretangular
+        th = math.tan(math.radians(canvas_fov) / 2)
+        ratio = math.tan(math.radians(src_fov) / 2) / th
+        cw_over_ch = aspect                       # o canvas cresce igual nas duas direcoes
+        snap = lambda v: max(multiple, int(round(v / multiple)) * multiple)
+        self.pw = snap(math.sqrt(mp * 1e6 * cw_over_ch))
+        self.ph = snap(self.pw / cw_over_ch)
+        self.fw = max(16, int(self.pw * ratio) // 2 * 2)
+        self.fh = max(16, int(self.fw / aspect) // 2 * 2)
+        self.x0, self.y0 = (self.pw - self.fw) // 2, (self.ph - self.fh) // 2
+        inset = max(3, int(0.02 * self.fw))
+        m = torch.ones(self.ph, self.pw, device=device)
+        m[self.y0 + inset:self.y0 + self.fh - inset, self.x0 + inset:self.x0 + self.fw - inset] = 0
+        self.mask1 = F.avg_pool2d(m[None, None], 9, 1, 4)[0, 0]
+        paste = torch.zeros(self.ph, self.pw, device=device)
+        feather = max(2, inset)
+        paste[self.y0:self.y0 + self.fh, self.x0:self.x0 + self.fw] = 1
+        self.paste = -F.max_pool2d(-paste[None, None], 2 * feather + 1, 1, feather)  # erode
+        self.paste = F.avg_pool2d(self.paste, 2 * feather + 1, 1, feather)[0, 0]
+
+        self.proj2 = Projector(mode, gh, canvas_fov, self.pw, self.ph, device, feather=0.03, dtype=torch.float32)
+        m2 = self.proj2.mask
+        r = max(2, int(0.02 * gw))
+        eroded = -F.max_pool2d(-m2, 2 * r + 1, 1, r)
+        self.mask2 = F.avg_pool2d(1 - eroded, 5, 1, 2).clamp(0, 1)[0, 0]
+        self.prev1 = self.prev2 = None
+        self.prev_thumb = None
+        self.prev_dark = True
+
+    def _ambient_plane(self, f: torch.Tensor) -> torch.Tensor:
+        from .canvas import Geometry, ambient
+        g = Geometry(self.pw, self.ph, self.fw, self.fh, self.x0, self.y0)
+        d = torch.zeros(self.fh, self.fw, device=self.dev)
+        c, _ = ambient(f, d, g, g.frame_mask(self.dev, 1, torch.float32))
+        return c
+
+    def reset(self):
+        self.prev1 = self.prev2 = None
+        self.prev_thumb = None
+
+    def step(self, gen, frame_lo: torch.Tensor, prompt: str, negative: str, seed: int, strength: float,
+             change_thr: float = 0.15, dark_thr: float = 0.06) -> torch.Tensor:
+        """frame_lo (3,h,w) [0,1] em qualquer tamanho -> equiretangular (3,gh,gw)."""
+        f = F.interpolate(frame_lo[None].float(), size=(self.fh, self.fw), mode="area")[0].clamp(0, 1)
+        thumb = F.interpolate(f.mean(0, keepdim=True)[None], size=(18, 32), mode="area")[0, 0]
+        dark = thumb.mean().item() < dark_thr
+        changed = self.prev_thumb is None or (thumb - self.prev_thumb).abs().mean().item() > change_thr
+        fresh = changed or self.prev_dark or self.prev1 is None
+        self.prev_thumb, self.prev_dark = thumb, dark
+
+        if dark:  # frame quase preto: periferia escura, sem gerador; o proximo recomeca do zero
+            plane = self._ambient_plane(f)
+            self.prev1 = self.prev2 = None
+            return self.proj2(plane[None])[0]
+
+        s = 1.0 if fresh else strength
+        # 1) plano largo
+        if fresh:
+            init1 = self._ambient_plane(f)
+        else:
+            init1 = self.prev1.clone()
+            sl = (slice(None), slice(self.y0, self.y0 + self.fh), slice(self.x0, self.x0 + self.fw))
+            init1[sl] = f
+        out1 = from_pil(gen.fill(to_pil(init1), to_pil(self.mask1), self.pw, self.ph, prompt, negative, seed, s),
+                        self.dev)
+        sl = (slice(None), slice(self.y0, self.y0 + self.fh), slice(self.x0, self.x0 + self.fw))
+        plane = out1.clone()
+        plane[sl] = f
+        plane = plane * self.paste + out1 * (1 - self.paste)   # frame original com costura suave
+        self.prev1 = plane
+
+        # 2) esfera: preenche o que o plano nao cobre
+        init2 = self.proj2(plane[None])[0] if fresh or self.prev2 is None else \
+            self.proj2(plane[None], bg=self.prev2[None])[0]
+        out2 = from_pil(gen.fill(to_pil(init2), to_pil(self.mask2), self.gw, self.gh, prompt, negative,
+                                 seed + 7, s), self.dev)
+        eq = self.proj2(plane[None], bg=out2[None])[0]      # onde o plano existe, ele vence (mais nitido)
+        self.prev2 = eq
+        return eq

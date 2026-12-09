@@ -72,7 +72,7 @@ class VDA:
             from . import trt_vda
             if trt_vda.available():
                 import tensorrt
-                tag = f"{encoder}_trt{tensorrt.__version__.split('.')[0]}{tensorrt.__version__.split('.')[1]}"
+                tag = f"{encoder}_trt{tensorrt.__version__.split('.')[0]}{tensorrt.__version__.split('.')[1]}_v2"
                 trt_vda.attach(self.model, os.path.join(os.path.dirname(repo), "engines"), tag)
             else:
                 print("      (TensorRT nao instalado: profundidade em PyTorch)")
@@ -84,9 +84,25 @@ class VDA:
         n = len(frames)
         if n < 4:  # o modelo trabalha em janelas; clipes muito curtos sao repetidos
             frames = np.concatenate([frames] * (4 // n + 1))[: max(4, n)]
-        d, _ = self.model.infer_video_depth(frames, fps, input_size=self.input_size,
-                                            device=self.device, fp32=self.fp32)
-        return np.asarray(d, dtype=np.float32)[:n]
+        with np.errstate(invalid="ignore", divide="ignore"):
+            d, _ = self.model.infer_video_depth(frames, fps, input_size=self.input_size,
+                                                device=self.device, fp32=self.fp32)
+        return _finite(np.asarray(d, dtype=np.float32)[:n])
+
+
+def _finite(d: np.ndarray) -> np.ndarray:
+    """Troca NaN/inf (frame a frame) pela mediana valida do frame, ou do bloco se o frame todo estiver ruim."""
+    bad = ~np.isfinite(d)
+    if not bad.any():
+        return d
+    good = d[~bad]
+    fill = float(np.median(good)) if good.size else 0.0
+    for i in range(len(d)):
+        b = bad[i]
+        if b.any():
+            ok = d[i][~b]
+            d[i][b] = float(np.median(ok)) if ok.size > 0.5 * b.size else fill
+    return d
 
 
 def fit_affine(src: np.ndarray, dst: np.ndarray) -> tuple[float, float]:
@@ -159,7 +175,7 @@ def scene_ranges(raw: np.memmap, scenes, lo: float = 2.0, hi: float = 98.0) -> l
     for s, e in scenes:
         idx = np.linspace(s, e - 1, num=min(24, e - s)).astype(int)
         v = np.asarray(raw[idx], dtype=np.float32)[:, ::2, ::2]
-        a, b = np.percentile(v, [lo, hi])
+        a, b = np.nanpercentile(v, [lo, hi])
         res.append((float(a), float(max(b, a + 1e-6))))
     return res
 

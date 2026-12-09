@@ -49,6 +49,11 @@ def _save_json(p, obj):
         json.dump(obj, f, indent=1)
 
 
+def to_pil_save(t, path):
+    from .sphere import to_pil
+    to_pil(t).save(path)
+
+
 def grab_frame(path: str, t: float, w: int, h: int) -> np.ndarray:
     cmd = [need("ffmpeg"), "-v", "error", "-ss", f"{t:.3f}", "-i", path, "-frames:v", "1",
            "-vf", f"scale={w}:{h}", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
@@ -110,7 +115,12 @@ class Converter:
         key = {"encoder": c.encoder, "dw": dw, "iw": c.depth_infer_width, "frames": n,
                "scenes": len(scenes), "input_size": c.input_size, "step": step}
         if (_load_json(meta_p) or {}).get("key") == key and os.path.isfile(p):
-            return np.load(p, mmap_mode="r")
+            cached = np.load(p, mmap_mode="r")
+            idx = np.linspace(0, len(cached) - 1, num=min(64, len(cached))).astype(int)
+            if np.isfinite(np.asarray(cached[idx], dtype=np.float32)).all():
+                return cached
+            print("      cache de profundidade com valores invalidos (NaN): recalculando")
+            del cached
         dfps = float(self.info.fps) / step
         print(f"[2/4] Profundidade (Video Depth Anything {c.encoder}, {dw}x{dh}, {dfps:.2f} fps"
               f"{' (1 a cada ' + str(step) + ' frames, interpolado no render)' if step > 1 else ''})...")
@@ -134,7 +144,7 @@ class Converter:
     # ---------------------------------------------------------------- 3. periferia gerada (FLUX/SD)
     def backgrounds(self, scenes, raw):
         """Gera os quadros-chave da periferia no equiretangular. Retorna (pasta, tag, quadros-chave por cena)."""
-        from .sphere import SphereGen, align_to_frame, frame_size_for, from_pil, gen_size, keyframes, to_pil
+        from .sphere import SphereGen, TwoStage, align_to_frame, frame_size_for, from_pil, gen_size, keyframes
 
         c = self.cfg
         bg_dir = os.path.join(self.cache, "bg")
@@ -147,7 +157,7 @@ class Converter:
             spec = f"flux|{c.flux_model}|{c.flux_quant}|{c.flux_steps}|{c.flux_guidance}"
         else:
             spec = f"sd|{c.sd_model}|{c.sd_negative}|{c.sd_lightning}|{c.sd_steps}|{c.sd_guidance}"
-        spec += f"|{c.sd_prompt}|{c.mode}|{gw}x{gh}|{c.src_fov}|{every}|{c.outpaint_strength}|{c.sd_seed}"
+        spec += f"|{c.sd_prompt}|{c.mode}|{gw}x{gh}|{c.src_fov}|{c.canvas_fov}|{every}|{c.outpaint_strength}|{c.sd_seed}|v2"
         tag = "eq_" + hashlib.md5(spec.encode()).hexdigest()[:10]
         P = lambda si, k, ext: os.path.join(bg_dir, f"{tag}_{si:05d}_{k:07d}{ext}")
 
@@ -176,26 +186,23 @@ class Converter:
                 gen = FluxOutpainter(c.flux_model, c.flux_steps, c.flux_guidance, c.flux_quant, self.dev)
             else:
                 gen = SDOutpainter(c.sd_model, c.sd_steps, c.sd_guidance, c.sd_lightning, self.dev, c.sd_compile)
-            mask_pil = to_pil(sg.gen_mask)
+            ts = TwoStage(c.mode, gw, gh, c.src_fov, c.canvas_fov, self.info.w / self.info.h, c.outpaint_mp,
+                          mult, self.dev)
             t0 = time.time()
             bar = tqdm(total=n_kf, unit="kf", leave=False)
             for si in todo_gen:
-                prev = None
-                for j, k in enumerate(kfs[si]):
-                    if os.path.isfile(P(si, k, ".png")):      # retomada: continua a cadeia do ponto salvo
-                        prev = from_pil(Image.open(P(si, k, ".png")), self.dev)
+                ts.reset()
+                for k in kfs[si]:
+                    if os.path.isfile(P(si, k, ".png")):      # retomada: o proximo gerado recomeca do zero
+                        ts.reset()
                         bar.update(1)
                         continue
-                    init = sg.init(frames[k], prev)
-                    strength = 1.0 if prev is None else c.outpaint_strength
-                    out = gen.fill(to_pil(init), mask_pil, gw, gh, c.sd_prompt, c.sd_negative,
-                                   c.sd_seed + si, strength)
-                    prev = from_pil(out, self.dev)
-                    out.save(P(si, k, ".png"))
+                    eq = ts.step(gen, frames[k], c.sd_prompt, c.sd_negative, c.sd_seed + si, c.outpaint_strength)
+                    to_pil_save(eq, P(si, k, ".png"))
                     bar.update(1)
             bar.close()
             gen.unload()
-            print(f"      {(time.time() - t0) / max(n_kf, 1):.1f} s por quadro-chave")
+            print(f"      {(time.time() - t0) / max(n_kf, 1):.1f} s por quadro-chave (2 passadas: plano + esfera)")
 
         print("      profundidade da periferia...")
         vda = VDA(c.vda_repo, c.encoder, c.vda_ckpt, c.input_size, self.dev, c.fp32, trt=False)
@@ -245,7 +252,7 @@ class Converter:
 
     def _disp(self, raw, i, si, frame_hi):
         a, b = self.ranges[si]
-        d = torch.from_numpy(self._raw_at(raw, i, si)).to(self.dev)
+        d = torch.nan_to_num(torch.from_numpy(self._raw_at(raw, i, si)).to(self.dev), nan=a)
         d = ((d - a) / (b - a)).clamp(0, 1) ** self.cfg.depth_curve
         return guided_upsample(d, frame_hi, frame_hi.shape[1:]).clamp(0, 1)
 

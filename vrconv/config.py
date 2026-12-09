@@ -21,7 +21,7 @@ class Config:
     outpaint: str = "ambient"         # none | ambient | sd | flux
     outpaint_mp: float = 0.6          # megapixels do equiretangular gerado (antes de ampliar)
     outpaint_every: float = 0.5       # segundos entre quadros-chave da periferia
-    outpaint_strength: float = 0.6    # img2img a partir do quadro-chave anterior (1 = gera do zero)
+    outpaint_strength: float = 0.75   # img2img a partir do quadro-chave anterior (1 = gera do zero)
     # 3D
     divergence: float = 3.0           # paralaxe maxima, % da largura do frame
     convergence: float = 0.0          # 0 = fundo no infinito (recomendado em VR)

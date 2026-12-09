@@ -113,3 +113,26 @@ def test_scene_depth_writer_chunks_and_scenes():
     wr.close()
     expect = np.array([i * 4 / 255 * 3 + 1 for i in range(n)])
     assert np.abs(out[:, 0, 0] - expect).max() < 0.02
+
+
+def test_two_stage_skips_dark_frames_and_resets_chain():
+    from PIL import Image
+    from vrconv.sphere import TwoStage
+
+    calls = []
+
+    class Gen:
+        def fill(self, img, mask, w, h, prompt, negative, seed, strength):
+            calls.append(strength)
+            return Image.new("RGB", (w, h), (200, 30, 30))
+
+    ts = TwoStage("180", 128, 128, 90, 130, 16 / 9, 0.016, 16, "cpu")
+    black = torch.zeros(3, 36, 64)
+    scene = torch.rand(3, 36, 64) * 0.5 + 0.3
+    other = torch.full((3, 36, 64), 0.95)                # outra imagem bem diferente (na mesma cena)
+    eq = ts.step(Gen(), black, "", "", 0, 0.7)            # inicio preto: nada vai para o gerador
+    assert calls == [] and eq.shape == (3, 128, 128)
+    ts.step(Gen(), scene, "", "", 0, 0.7)                 # depois do preto: do zero
+    ts.step(Gen(), scene, "", "", 0, 0.7)                 # mesma cena: img2img
+    ts.step(Gen(), other, "", "", 0, 0.7)                 # mudou muito: do zero
+    assert calls == [1.0, 1.0, 0.7, 0.7, 1.0, 1.0]

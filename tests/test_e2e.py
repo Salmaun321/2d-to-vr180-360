@@ -81,7 +81,8 @@ def test_end_to_end_flux_backend(tmp_path, monkeypatch):
     cfg = parse([src, "-o", out, "--eye-res", "256", "--no-hwaccel", "--codec", "libx265", "--outpaint", "flux",
                  "--outpaint-mp", "0.05", "--depth-width", "64", "--depth-infer-width", "160", "--cq", "10"])
     assert pipeline.Converter(cfg).run() == 0
-    assert calls[0] == 1.0 and all(s < 1.0 for s in calls[1:]) and len(calls) == 5   # 2 s / 0,5 s + ultimo
+    assert len(calls) == 10                         # 5 quadros-chave x 2 passadas (plano + esfera)
+    assert calls[0] == calls[1] == 1.0 and any(s < 1.0 for s in calls[2:])   # 1o do zero, depois img2img
     png = str(tmp_path / "f.png")
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", out, "-vf", "select=eq(n\\,12)", "-frames:v", "1", png],
                    check=True)

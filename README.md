@@ -53,7 +53,7 @@ A saída se chama `filme_180_LR.mp4` / `filme_360_TB.mp4`. DeoVR, HereSphere, Sk
 | `--prompt` | | Descreve o cenário para ajudar o SD/FLUX (ex.: "show ao vivo, palco com luzes") |
 | `--outpaint-mp` | 0.6 | Megapixels do equiretangular gerado (768x768 no 180). Mais = mais detalhe, mais lento |
 | `--outpaint-every` | 0.5 | Segundos entre quadros-chave da periferia. Menos = acompanha melhor o vídeo, mais lento |
-| `--outpaint-strength` | 0.6 | Quanto cada quadro-chave muda em relação ao anterior (1 = gera do zero toda vez) |
+| `--outpaint-strength` | 0.75 | Quanto cada quadro-chave muda em relação ao anterior (1 = gera do zero toda vez) |
 | `--flux-steps` / `--flux-quant` | 20 / nf4 | Passos do FLUX / quantização (nf4 cabe na 4090) |
 | `--no-trt` | | Profundidade em PyTorch puro, sem TensorRT |
 | `--dibr auto\|cuda\|torch` | auto | DIBR em kernel CUDA ou PyTorch |
@@ -78,7 +78,7 @@ O FLUX.1 Fill [dev] tem acesso restrito no Hugging Face. Uma vez só:
 
 O primeiro uso baixa ~30 GB. O transformer roda em NF4, e o T5 reveza com ele na GPU (offload), então cabe nos 24 GB.
 
-**Como a periferia é gerada (SD e FLUX):** direto no equiretangular, cobrindo a meia esfera inteira (ou a esfera no 360), com o frame projetado no centro. Gera um quadro-chave a cada `--outpaint-every` segundos: o primeiro da cena do zero, os seguintes em img2img a partir do anterior com o frame novo colado no centro, para a periferia acompanhar a cena sem pular. No render, os dois quadros-chave vizinhos se misturam. Cada quadro-chave ganha profundidade e passa pelo DIBR, então a periferia também fica em 3D.
+**Como a periferia é gerada (SD e FLUX):** em duas passadas por quadro-chave. Primeiro um plano largo de 130° em volta do frame (onde o FLUX fica melhor); depois esse plano é projetado no equiretangular e uma segunda passada preenche o resto da meia esfera (ou da esfera no 360): laterais, céu e chão. Frames quase pretos não vão para o gerador. Gera um quadro-chave a cada `--outpaint-every` segundos: o primeiro da cena do zero, os seguintes em img2img a partir do anterior com o frame novo colado no centro, para a periferia acompanhar a cena sem pular. No render, os dois quadros-chave vizinhos se misturam. Cada quadro-chave ganha profundidade e passa pelo DIBR, então a periferia também fica em 3D.
 
 Custo: um clipe de 4 min a 60 fps com 1 quadro-chave a cada 0,5 s são ~480 gerações. Para ir mais rápido: `--outpaint-every 1` ou `--flux-steps 12`.
 
