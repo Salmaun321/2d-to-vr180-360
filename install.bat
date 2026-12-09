@@ -7,6 +7,9 @@ call .venv\Scripts\activate.bat
 python -m pip install --upgrade pip
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128 || goto :err
 pip install -r requirements.txt || goto :err
+rem MoGe-2 (FOV por cena): sem dependencias opcionais (o flex-gemm precisa compilar e nao e usado)
+pip install --no-deps "moge @ git+https://github.com/microsoft/MoGe.git" || goto :err
+pip install scipy "utils3d_moge @ git+https://github.com/EasternJournalist/utils3d-moge.git@62f09d58509485564e24d5d9f6aac9ee9ebc0c37" || goto :err
 if not exist third_party mkdir third_party
 if not exist third_party\Video-Depth-Anything git clone --depth 1 https://github.com/DepthAnything/Video-Depth-Anything third_party\Video-Depth-Anything || goto :err
 python tools\download_models.py || goto :err

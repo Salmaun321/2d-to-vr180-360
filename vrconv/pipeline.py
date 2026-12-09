@@ -49,6 +49,13 @@ def _save_json(p, obj):
         json.dump(obj, f, indent=1)
 
 
+def from_png(path, device):
+    from PIL import Image
+
+    from .sphere import from_pil
+    return from_pil(Image.open(path), device)
+
+
 def to_pil_save(t, path):
     from .sphere import to_pil
     to_pil(t).save(path)
@@ -141,82 +148,139 @@ class Converter:
         _save_json(meta_p, {"key": key})
         return np.load(p, mmap_mode="r")
 
+    # ---------------------------------------------------------------- 2b. FOV por cena (MoGe-2)
+    def fovs(self, scenes) -> list[float]:
+        c = self.cfg
+        if c.src_fov > 0:
+            return [float(c.src_fov)] * len(scenes)
+        from .fov import FovEstimator, is_dark, sample_indices, scene_fov
+        p = os.path.join(self.cache, "fov.json")
+        key = {"src": os.path.abspath(c.input), "size": os.path.getsize(c.input), "scenes": scenes,
+               "model": c.fov_model, "lo": c.fov_min, "hi": c.fov_max}
+        old = _load_json(p)
+        if old and old.get("key") == key:
+            return old["fov"]
+        try:
+            est = FovEstimator(c.fov_model, self.dev)
+        except Exception as e:
+            print(f"AVISO: MoGe-2 indisponivel ({str(e).splitlines()[0]}); usando FOV de {c.fov_default} graus.")
+            return [float(c.fov_default)] * len(scenes)
+        print("[2b] FOV por cena (MoGe-2)...")
+        want: dict[int, int] = {}
+        for si, (s, e) in enumerate(scenes):
+            for i in sample_indices(s, e):
+                want[i] = si
+        last = max(want)
+        w = min(960, self.info.w)
+        h = _even(w * self.info.h / self.info.w)
+        res: list[list[float]] = [[] for _ in scenes]
+        for i, fr in enumerate(tqdm(Reader(c.input, w, h, self.info.fps, hwaccel=c.hwaccel, prefetch=64,
+                                           limit=last + 1), total=last + 1, unit="f", leave=False)):
+            if i in want and not is_dark(fr):
+                res[want[i]].append(est(fr))
+        est.unload()
+        fov = [scene_fov(r, c.fov_default, c.fov_min, c.fov_max) for r in res]
+        _save_json(p, {"key": key, "fov": fov, "raw": res})
+        txt = ", ".join(f"{v:.0f}" for v in fov[:12]) + (" ..." if len(fov) > 12 else "")
+        print(f"      FOV por cena (graus): {txt}")
+        return fov
+
     # ---------------------------------------------------------------- 3. periferia gerada (FLUX/SD)
-    def backgrounds(self, scenes, raw):
-        """Gera os quadros-chave da periferia no equiretangular. Retorna (pasta, tag, quadros-chave por cena)."""
-        from .sphere import SphereGen, TwoStage, align_to_frame, frame_size_for, from_pil, gen_size, keyframes
+    def backgrounds(self, scenes, raw, fovs):
+        """Periferia no equiretangular, gerada a cada frame ate --outpaint-fps.
+        Uma passada so pelo video: decodifica, gera, e a cada bloco calcula a profundidade da periferia."""
+        from PIL import Image
+
+        from .sphere import SphereChain, SphereGen, align_to_frame, frame_size_for, gen_size, keyframes
 
         c = self.cfg
         bg_dir = os.path.join(self.cache, "bg")
         os.makedirs(bg_dir, exist_ok=True)
         mult = 16 if c.outpaint == "flux" else 64
         gw, gh = gen_size(c.mode, c.outpaint_mp, mult)
-        every = max(1, int(round(c.outpaint_every * float(self.info.fps))))
+        fps = float(self.info.fps)
+        every = max(1, int(math.ceil(fps / c.outpaint_fps - 1e-6))) if c.outpaint_fps > 0 else 1
         kfs = [keyframes(s, e, every) for s, e in scenes]
         if c.outpaint == "flux":
             spec = f"flux|{c.flux_model}|{c.flux_quant}|{c.flux_steps}|{c.flux_guidance}"
         else:
             spec = f"sd|{c.sd_model}|{c.sd_negative}|{c.sd_lightning}|{c.sd_steps}|{c.sd_guidance}"
-        spec += f"|{c.sd_prompt}|{c.mode}|{gw}x{gh}|{c.src_fov}|{c.canvas_fov}|{every}|{c.outpaint_strength}|{c.sd_seed}|v2"
+        spec += f"|{c.sd_prompt}|{c.mode}|{gw}x{gh}|{every}|{c.outpaint_strength}|{c.sd_seed}|v3"
         tag = "eq_" + hashlib.md5(spec.encode()).hexdigest()[:10]
-        P = lambda si, k, ext: os.path.join(bg_dir, f"{tag}_{si:05d}_{k:07d}{ext}")
+        P = lambda si, k, ext: os.path.join(bg_dir, f"{tag}_{si:05d}_{k:07d}_f{fovs[si]:.1f}{ext}")
+        self._bgpath = P
 
-        todo_gen = [si for si in range(len(scenes)) if any(not os.path.isfile(P(si, k, ".png")) for k in kfs[si])]
-        todo_d = [si for si in range(len(scenes)) if any(not os.path.isfile(P(si, k, "_disp.npy")) for k in kfs[si])]
-        if not todo_d:
+        want = {k: si for si in range(len(scenes)) for k in kfs[si] if not os.path.isfile(P(si, k, "_disp.npy"))}
+        if not want:
             return bg_dir, tag, kfs
-        fw, fh = frame_size_for(gw, c.mode, c.src_fov, self.info.w / self.info.h)
-        sg = SphereGen(c.mode, gw, gh, c.src_fov, fw, fh, self.dev)
-        want = {k: si for si in todo_d for k in kfs[si]}
-
-        # frames dos quadros-chave (decodificados em baixa resolucao numa passada so)
-        frames = {}
-        for i, fr in enumerate(Reader(c.input, fw, fh, self.info.fps, hwaccel=c.hwaccel, prefetch=64,
-                                      limit=c.max_frames)):
-            if i in want:
-                frames[i] = torch.from_numpy(fr.copy()).to(self.dev).permute(2, 0, 1).float() / 255
-        from PIL import Image
-
-        if todo_gen:
-            n_kf = sum(len(kfs[si]) for si in todo_gen)
-            name = "FLUX.1 Fill" if c.outpaint == "flux" else "SDXL"
-            print(f"[3/4] Periferia {name}: {n_kf} quadros-chave (1 a cada {every} frames) em {gw}x{gh}...")
-            from .outpaint import FluxOutpainter, SDOutpainter
-            if c.outpaint == "flux":
-                gen = FluxOutpainter(c.flux_model, c.flux_steps, c.flux_guidance, c.flux_quant, self.dev)
-            else:
-                gen = SDOutpainter(c.sd_model, c.sd_steps, c.sd_guidance, c.sd_lightning, self.dev, c.sd_compile)
-            ts = TwoStage(c.mode, gw, gh, c.src_fov, c.canvas_fov, self.info.w / self.info.h, c.outpaint_mp,
-                          mult, self.dev)
-            t0 = time.time()
-            bar = tqdm(total=n_kf, unit="kf", leave=False)
-            for si in todo_gen:
-                ts.reset()
-                for k in kfs[si]:
-                    if os.path.isfile(P(si, k, ".png")):      # retomada: o proximo gerado recomeca do zero
-                        ts.reset()
-                        bar.update(1)
-                        continue
-                    eq = ts.step(gen, frames[k], c.sd_prompt, c.sd_negative, c.sd_seed + si, c.outpaint_strength)
-                    to_pil_save(eq, P(si, k, ".png"))
-                    bar.update(1)
-            bar.close()
-            gen.unload()
-            print(f"      {(time.time() - t0) / max(n_kf, 1):.1f} s por quadro-chave (2 passadas: plano + esfera)")
-
-        print("      profundidade da periferia...")
+        name = "FLUX.1 Fill" if c.outpaint == "flux" else "SDXL"
+        print(f"[3/4] Periferia {name}: {len(want)} frames (1 a cada {every}) em {gw}x{gh}...")
+        from .outpaint import FluxOutpainter, SDOutpainter
+        if c.outpaint == "flux":
+            gen = FluxOutpainter(c.flux_model, c.flux_steps, c.flux_guidance, c.flux_quant, self.dev)
+        else:
+            gen = SDOutpainter(c.sd_model, c.sd_steps, c.sd_guidance, c.sd_lightning, self.dev, c.sd_compile)
         vda = VDA(c.vda_repo, c.encoder, c.vda_ckpt, c.input_size, self.dev, c.fp32, trt=False)
-        for si in tqdm(todo_d, unit="cena", leave=False):
-            imgs = [np.asarray(Image.open(P(si, k, ".png")).convert("RGB")) for k in kfs[si]]
-            ds = vda.infer(np.stack(imgs), 1.0 / max(c.outpaint_every, 1e-3))
-            a, b = np.percentile(ds[:, ::2, ::2], [2, 98])
-            for k, d in zip(kfs[si], ds):
-                bd = torch.from_numpy(np.clip((d - a) / max(b - a, 1e-6), 0, 1)).to(self.dev)
-                fd = sg.project_disp(self._disp(raw, k, si, frames[k]))
-                bd = align_to_frame(bd, fd, sg.frame_mask)
+
+        aspect = self.info.w / self.info.h
+        dw, dh = frame_size_for(gw, c.mode, max(fovs), aspect)       # decodifica no maior tamanho necessario
+        sgs: dict[float, SphereGen] = {}
+        chains: dict[int, SphereChain] = {}
+        buf: list[tuple[int, int, torch.Tensor, torch.Tensor, torch.Tensor]] = []   # (si, k, eq, fd_eq, mask)
+
+        def flush():
+            if not buf:
+                return
+            imgs = np.stack([(e.clamp(0, 1) * 255).round().byte().permute(1, 2, 0).cpu().numpy() for _, _, e, _, _ in buf])
+            ds = vda.infer(imgs, fps / every)
+            lo, hi = np.percentile(ds[:, ::2, ::2], [2, 98])
+            for (si, k, _, fd, fm), d in zip(buf, ds):
+                bd = torch.from_numpy(np.clip((d - lo) / max(hi - lo, 1e-6), 0, 1)).to(self.dev)
+                bd = align_to_frame(bd, fd, fm)
                 np.save(P(si, k, "_disp.npy"), bd.half().cpu().numpy())
+            buf.clear()
+
+        t0 = time.time()
+        done = 0
+        bar = tqdm(total=len(want), unit="f", leave=False)
+        last = max(want)
+        with torch.inference_mode():
+            for i, fr in enumerate(Reader(c.input, dw, dh, self.info.fps, hwaccel=c.hwaccel, prefetch=16,
+                                          limit=last + 1)):
+                if i not in want:
+                    continue
+                si = want[i]
+                fv = round(fovs[si], 1)
+                if fv not in sgs:
+                    fw, fh = frame_size_for(gw, c.mode, fv, aspect)
+                    sgs[fv] = SphereGen(c.mode, gw, gh, fv, fw, fh, self.dev)
+                sg = sgs[fv]
+                if si not in chains:
+                    if buf and buf[-1][0] != si:
+                        flush()
+                    chains.clear()
+                    chains[si] = SphereChain(sg)
+                ch = chains[si]
+                f = torch.from_numpy(fr.copy()).to(self.dev).permute(2, 0, 1).float() / 255
+                f = F.interpolate(f[None], size=(sg.proj_frame_hw()), mode="area")[0]
+                if os.path.isfile(P(si, i, ".png")):
+                    eq = from_png(P(si, i, ".png"), self.dev)
+                    ch.reset()
+                else:
+                    eq = ch.step(gen, f, c.sd_prompt, c.sd_negative, c.sd_seed + si, c.outpaint_strength)
+                    to_pil_save(eq, P(si, i, ".png"))
+                fd = sg.project_disp(self._disp(raw, i, si, f))
+                buf.append((si, i, eq, fd, sg.frame_mask))
+                if len(buf) >= 48:
+                    flush()
+                done += 1
+                bar.update(1)
+            flush()
+        bar.close()
+        gen.unload()
         del vda
         torch.cuda.empty_cache()
+        print(f"      {(time.time() - t0) / max(done, 1):.2f} s por frame de periferia")
         return bg_dir, tag, kfs
 
     # ---------------------------------------------------------------- utilitarios
@@ -269,33 +333,44 @@ class Converter:
         starts = [s for s, _ in scenes]
 
         gen_mode = c.outpaint in ("sd", "flux")
-        canvas_fov = c.src_fov if gen_mode else c.canvas_fov   # periferia gerada: canvas = so o frame
-        g = cv.Geometry.build(self.info.w, self.info.h, c.src_fov, canvas_fov, c.eye_res, c.mode,
-                              c.max_canvas_w)
-        fmask = g.frame_mask(self.dev, max(4, int(g.fw * c.feather)), self.dt)
-        print(f"Canvas {g.cw}x{g.ch} (frame {g.fw}x{g.fh}) | FOV {c.src_fov} -> {canvas_fov} graus")
+        fovs = self.fovs(scenes)
+        self.scene_fov = fovs
 
         bg_dir = tag = kfs = None
         if gen_mode:
-            bg_dir, tag, kfs = self.backgrounds(scenes, raw)
+            bg_dir, tag, kfs = self.backgrounds(scenes, raw, fovs)
 
-        proj = Projector(c.mode, c.eye_res, max(canvas_fov, c.src_fov), g.cw, g.ch, self.dev, c.falloff,
-                         dtype=self.dt)
-        eh, ew = proj.out_hw
+        # geometria por FOV (canvas, mascara, projetor), criada sob demanda e reaproveitada
+        geo: dict[float, tuple] = {}
+
+        def geometry(fov: float):
+            fv = round(fov, 1)
+            if fv not in geo:
+                cfov = fv if gen_mode else max(c.canvas_fov, fv)       # periferia gerada: canvas = so o frame
+                g = cv.Geometry.build(self.info.w, self.info.h, fv, cfov, c.eye_res, c.mode, c.max_canvas_w)
+                fmask = g.frame_mask(self.dev, max(4, int(g.fw * c.feather)), self.dt)
+                proj = Projector(c.mode, c.eye_res, max(cfov, fv), g.cw, g.ch, self.dev, c.falloff, dtype=self.dt)
+                geo[fv] = (g, fmask, proj)
+                if len(geo) > 4:
+                    geo.pop(next(iter(geo)))
+            return geo[fv]
+
+        eh = c.eye_res
+        ew = eh if c.mode == "180" else eh * 2
         ow, oh = (ew * 2, eh) if c.mode == "180" else (ew, eh * 2)
         print(f"[4/4] Render VR{c.mode} {ow}x{oh} -> {c.output}")
         wr = Writer(c.output, ow, oh, self.info.fps, c.input if self.info.has_audio else None,
                     c.ten_bit, c.cq, c.nvenc_preset, c.maxrate, c.mode, c.codec,
                     duration=c.max_frames / float(self.info.fps) if c.max_frames else 0.0)
-        max_disp = c.divergence / 100.0 * g.fw
         total = min(n, c.max_frames) if c.max_frames else n
 
         dibr = get_dibr(c.dibr)
         bgs = None
         if gen_mode:
             from .sphere import BgEyes
-            max_disp_eq = c.divergence / 100.0 * (c.eye_res / math.pi) * math.radians(c.src_fov)
-            bgs = BgEyes(bg_dir, tag, eh, ew, dibr, max_disp_eq, c.convergence, c.swap, self.dev, self.dt)
+            disp_eq = lambda si: c.divergence / 100.0 * (c.eye_res / math.pi) * math.radians(fovs[si])
+            bgs = BgEyes(bg_dir, tag, eh, ew, dibr, disp_eq, c.convergence, c.swap, self.dev, self.dt)
+            bgs.path = lambda si, k, ext: self._bgpath(si, k, ext)
         t0 = time.time()
         rd = Reader(c.input, self.info.w, self.info.h, self.info.fps, hwaccel=c.hwaccel, limit=c.max_frames)
         with torch.inference_mode():
@@ -303,17 +378,16 @@ class Converter:
                 if i >= total:
                     break
                 si = bisect.bisect_right(starts, i) - 1
+                g, fmask, proj = geometry(fovs[si])
                 f = torch.from_numpy(fr.copy()).to(self.dev, non_blocking=True).permute(2, 0, 1).to(self.dt) / 255
                 f = F.interpolate(f[None], size=(g.fh, g.fw), mode="bicubic", align_corners=False,
                                   antialias=g.fw < self.info.w)[0].clamp(0, 1)
                 d = self._disp(raw, min(i, n - 1), si, f).to(self.dt)
-
-                if c.outpaint in ("ambient", "sd", "flux"):
-                    canv, cd = cv.ambient(f, d, g, fmask)
-                else:
+                if c.outpaint == "none":
                     canv, cd = cv.black(f, d, g, fmask)
-
-                eyes = dibr(canv, cd, max_disp, c.convergence, c.swap)
+                else:
+                    canv, cd = cv.ambient(f, d, g, fmask)
+                eyes = dibr(canv, cd, c.divergence / 100.0 * g.fw, c.convergence, c.swap)
                 bg = bgs.at(si, kfs[si], i) if bgs is not None else None
                 out = compose(proj(eyes.to(self.dt), bg=bg), c.mode)
                 wr.write(rgb_to_yuv420(out, c.ten_bit))

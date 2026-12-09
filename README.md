@@ -47,13 +47,14 @@ A saída se chama `filme_180_LR.mp4` / `filme_360_TB.mp4`. DeoVR, HereSphere, Sk
 |---|---|---|
 | `--mode 180\|360` | 180 | Formato de saída |
 | `--eye-res` | 2880 | Altura por olho. 180: 2×N × N; 360: 2N × 2N |
-| `--src-fov` | 90 | Quantos graus o vídeo original ocupa. Maior = "tela" maior |
-| `--canvas-fov` | 130 | Até onde vai a periferia gerada. Fora disso, escurece suavemente |
+| `--src-fov` | auto | FOV horizontal da câmera. `auto` estima um valor por cena com o MoGe-2; um número fixa para o vídeo todo |
+| `--fov-min` / `--fov-max` | 40 / 120 | Limites do FOV estimado (evita "telas" minúsculas em teleobjetivas) |
+| `--canvas-fov` | 130 | Só no modo ambiente: até onde vão as bordas esticadas |
 | `--outpaint none\|ambient\|sd\|flux` | ambient | Periferia preta, ambiente (só bordas esticadas e desfocadas, sem IA), SDXL ou FLUX.1 Fill |
 | `--prompt` | | Descreve o cenário para ajudar o SD/FLUX (ex.: "show ao vivo, palco com luzes") |
 | `--outpaint-mp` | 0.6 | Megapixels do equiretangular gerado (768x768 no 180). Mais = mais detalhe, mais lento |
-| `--outpaint-every` | 0.5 | Segundos entre quadros-chave da periferia. Menos = acompanha melhor o vídeo, mais lento |
-| `--outpaint-strength` | 0.75 | Quanto cada quadro-chave muda em relação ao anterior (1 = gera do zero toda vez) |
+| `--outpaint-fps` | 30 | Periferia gerada a cada frame até esse fps (24/30 fps: todo frame; 60 fps: 1 a cada 2) |
+| `--outpaint-strength` | 0.5 | Quanto cada frame da periferia muda em relação ao anterior. Menor = mais estável e mais rápido |
 | `--flux-steps` / `--flux-quant` | 20 / nf4 | Passos do FLUX / quantização (nf4 cabe na 4090) |
 | `--no-trt` | | Profundidade em PyTorch puro, sem TensorRT |
 | `--dibr auto\|cuda\|torch` | auto | DIBR em kernel CUDA ou PyTorch |
@@ -78,9 +79,13 @@ O FLUX.1 Fill [dev] tem acesso restrito no Hugging Face. Uma vez só:
 
 O primeiro uso baixa ~30 GB. O transformer roda em NF4, e o T5 reveza com ele na GPU (offload), então cabe nos 24 GB.
 
-**Como a periferia é gerada (SD e FLUX):** em duas passadas por quadro-chave. Primeiro um plano largo de 130° em volta do frame (onde o FLUX fica melhor); depois esse plano é projetado no equiretangular e uma segunda passada preenche o resto da meia esfera (ou da esfera no 360): laterais, céu e chão. Frames quase pretos não vão para o gerador. Gera um quadro-chave a cada `--outpaint-every` segundos: o primeiro da cena do zero, os seguintes em img2img a partir do anterior com o frame novo colado no centro, para a periferia acompanhar a cena sem pular. No render, os dois quadros-chave vizinhos se misturam. Cada quadro-chave ganha profundidade e passa pelo DIBR, então a periferia também fica em 3D.
+**Como a periferia é gerada (SD e FLUX):** direto no equiretangular, cobrindo a meia esfera inteira (ou a esfera no 360), com o frame projetado no centro no tamanho do FOV estimado. É gerada a cada frame (até 30 fps). O primeiro frame da cena sai do zero; os seguintes partem do anterior em img2img (`--outpaint-strength 0.5`), o que dá continuidade e roda só metade dos passos. Frames quase pretos não vão para o gerador, e a cadeia recomeça depois de fades e mudanças bruscas. A periferia também ganha profundidade e passa pelo DIBR.
 
-Custo: um clipe de 4 min a 60 fps com 1 quadro-chave a cada 0,5 s são ~480 gerações. Para ir mais rápido: `--outpaint-every 1` ou `--flux-steps 12`.
+**Custo:** é a parte mais pesada. Um clipe de 4 min a 60 fps tem ~7.200 frames de periferia. Meça no preview (o console mostra "s por frame de periferia") e, se precisar, use `--outpaint-mp 0.4`, `--flux-steps 12` ou `--outpaint-fps 15`.
+
+## FOV por cena (MoGe-2)
+
+Com `--src-fov auto` (padrão), o MoGe-2 (Microsoft) estima o FOV horizontal da câmera em 5 frames de cada cena, descartando frames escuros, e usa a mediana, limitada entre `--fov-min` e `--fov-max`. O resultado fica em `fov.json` no cache e é impresso no console. Com isso, o tamanho da "tela" no VR e a geometria da periferia seguem a lente real de cada plano. Para um tamanho fixo, use `--src-fov 90`.
 
 ## Aceleração
 

@@ -115,9 +115,9 @@ def test_scene_depth_writer_chunks_and_scenes():
     assert np.abs(out[:, 0, 0] - expect).max() < 0.02
 
 
-def test_two_stage_skips_dark_frames_and_resets_chain():
+def test_sphere_chain_skips_dark_frames_and_resets():
     from PIL import Image
-    from vrconv.sphere import TwoStage
+    from vrconv.sphere import SphereChain, SphereGen
 
     calls = []
 
@@ -126,13 +126,32 @@ def test_two_stage_skips_dark_frames_and_resets_chain():
             calls.append(strength)
             return Image.new("RGB", (w, h), (200, 30, 30))
 
-    ts = TwoStage("180", 128, 128, 90, 130, 16 / 9, 0.016, 16, "cpu")
+    sg = SphereGen("180", 128, 128, 90, 64, 36, "cpu")
+    ch = SphereChain(sg)
     black = torch.zeros(3, 36, 64)
     scene = torch.rand(3, 36, 64) * 0.5 + 0.3
-    other = torch.full((3, 36, 64), 0.95)                # outra imagem bem diferente (na mesma cena)
-    eq = ts.step(Gen(), black, "", "", 0, 0.7)            # inicio preto: nada vai para o gerador
+    other = torch.full((3, 36, 64), 0.95)
+    eq = ch.step(Gen(), black, "", "", 0, 0.5)            # inicio preto: nada vai para o gerador
     assert calls == [] and eq.shape == (3, 128, 128)
-    ts.step(Gen(), scene, "", "", 0, 0.7)                 # depois do preto: do zero
-    ts.step(Gen(), scene, "", "", 0, 0.7)                 # mesma cena: img2img
-    ts.step(Gen(), other, "", "", 0, 0.7)                 # mudou muito: do zero
-    assert calls == [1.0, 1.0, 0.7, 0.7, 1.0, 1.0]
+    ch.step(Gen(), scene, "", "", 0, 0.5)                 # depois do preto: do zero
+    eq = ch.step(Gen(), scene, "", "", 0, 0.5)            # mesma cena: img2img
+    ch.step(Gen(), other, "", "", 0, 0.5)                 # mudou muito: do zero
+    assert calls == [1.0, 0.5, 1.0]
+    assert eq[0, 64, 5] > 0.7 and eq[1, 64, 5] < 0.2      # periferia veio do gerador (vermelho)
+
+
+def test_fov_helpers():
+    from vrconv.fov import sample_indices, scene_fov
+    idx = sample_indices(100, 200)
+    assert len(idx) == 5 and idx[0] >= 110 and idx[-1] <= 189
+    assert sample_indices(5, 6) == [5]
+    assert scene_fov([50, 60, 200, float("nan")], 90, 40, 120) == 60   # mediana, sem NaN
+    assert scene_fov([20, 25], 90, 40, 120) == 40                      # limite inferior
+    assert scene_fov([], 90, 40, 120) == 90                            # sem estimativa: padrao
+
+
+def test_fov_arg():
+    from vrconv.config import parse
+    assert parse(["x.mp4"]).src_fov == 0.0
+    assert parse(["x.mp4", "--src-fov", "auto"]).src_fov == 0.0
+    assert parse(["x.mp4", "--src-fov", "70"]).src_fov == 70.0

@@ -1,4 +1,5 @@
 """Ponta a ponta na CPU com um VDA falso (profundidade = brilho) e libx265. Precisa do ffmpeg."""
+import json
 import os
 import shutil
 import subprocess
@@ -30,7 +31,8 @@ def test_end_to_end(tmp_path, monkeypatch, mode, rate):
     monkeypatch.setattr(pipeline, "VDA", FakeVDA)
     out = str(tmp_path / f"out_{mode}.mp4")
     cfg = parse([src, "-o", out, "--mode", mode, "--eye-res", "256", "--no-hwaccel", "--codec", "libx265",
-                 "--depth-width", "64", "--depth-infer-width", "160", "--depth-chunk", "8", "--depth-overlap", "2"])
+                 "--depth-width", "64", "--depth-infer-width", "160", "--depth-chunk", "8", "--depth-overlap", "2",
+                 "--src-fov", "90"])
     assert pipeline.Converter(cfg).run() == 0
     info = probe(out)
     assert (info.w, info.h) == ((512, 256) if mode == "180" else (512, 512))
@@ -78,11 +80,24 @@ def test_end_to_end_flux_backend(tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline, "VDA", FakeVDA)
     monkeypatch.setattr(outpaint, "FluxOutpainter", FakeFlux)
     out = str(tmp_path / "out.mp4")
+    class FakeFov:      # FOV "estimado" de 80 graus, sem baixar o MoGe-2
+        def __init__(self, *a, **k):
+            pass
+
+        def __call__(self, frame):
+            return 80.0
+
+        def unload(self):
+            pass
+
+    from vrconv import fov
+    monkeypatch.setattr(fov, "FovEstimator", FakeFov)
     cfg = parse([src, "-o", out, "--eye-res", "256", "--no-hwaccel", "--codec", "libx265", "--outpaint", "flux",
                  "--outpaint-mp", "0.05", "--depth-width", "64", "--depth-infer-width", "160", "--cq", "10"])
     assert pipeline.Converter(cfg).run() == 0
-    assert len(calls) == 10                         # 5 quadros-chave x 2 passadas (plano + esfera)
-    assert calls[0] == calls[1] == 1.0 and any(s < 1.0 for s in calls[2:])   # 1o do zero, depois img2img
+    assert json.load(open(tmp_path / "out.vrcache" / "fov.json"))["fov"] == [80.0]
+    assert len(calls) == 24                         # 12 fps <= 30: periferia gerada em todo frame
+    assert calls[0] == 1.0 and any(s < 1.0 for s in calls[1:])   # 1o do zero, depois img2img
     png = str(tmp_path / "f.png")
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", out, "-vf", "select=eq(n\\,12)", "-frames:v", "1", png],
                    check=True)
