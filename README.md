@@ -29,6 +29,7 @@ Arraste o vídeo sobre um dos `.bat`:
 | `preview_10s.bat` | VR180, só os primeiros 300 frames: use para calibrar |
 | `convert_vr180.bat` | VR180 5760x2880, periferia ambiente (sem IA) |
 | `convert_vr180_sd.bat` | VR180 com periferia gerada pelo SDXL (um fundo por cena) |
+| `convert_vr180_flux.bat` | VR180 com periferia gerada pelo **FLUX.1 Fill** (melhor qualidade, um fundo por cena) |
 | `convert_vr360.bat` | VR360 4096x4096 em cima/embaixo (experimental) |
 
 Ou pela linha de comando:
@@ -48,7 +49,12 @@ A saída se chama `filme_180_LR.mp4` / `filme_360_TB.mp4`. DeoVR, HereSphere, Sk
 | `--eye-res` | 2880 | Altura por olho. 180: 2×N × N; 360: 2N × 2N |
 | `--src-fov` | 90 | Quantos graus o vídeo original ocupa. Maior = "tela" maior |
 | `--canvas-fov` | 130 | Até onde vai a periferia gerada. Fora disso, escurece suavemente |
-| `--outpaint none\|ambient\|sd` | ambient | Periferia preta, ambiente (bordas esticadas e desfocadas) ou SDXL |
+| `--outpaint none\|ambient\|sd\|flux` | ambient | Periferia preta, ambiente (só bordas esticadas e desfocadas, sem IA), SDXL ou FLUX.1 Fill |
+| `--prompt` | | Descreve o cenário para ajudar o SD/FLUX (ex.: "show ao vivo, palco com luzes") |
+| `--outpaint-mp` | 1.5 | Megapixels do fundo gerado. Mais = mais detalhe e mais lento |
+| `--flux-steps` / `--flux-quant` | 28 / nf4 | Passos do FLUX / quantização (nf4 cabe na 4090) |
+| `--no-trt` | | Profundidade em PyTorch puro, sem TensorRT |
+| `--dibr auto\|cuda\|torch` | auto | DIBR em kernel CUDA ou PyTorch |
 | `--divergence` | 3.0 | Força 3D: paralaxe máxima em % da largura do frame |
 | `--convergence` | 0.0 | 0 = fundo no infinito. Em VR, deixe 0 (valores >0 jogam o fundo "além do infinito" e cansam a vista) |
 | `--depth-curve` | 1.0 | <1 realça o fundo, >1 realça o primeiro plano |
@@ -60,13 +66,30 @@ A saída se chama `filme_180_LR.mp4` / `filme_360_TB.mp4`. DeoVR, HereSphere, Sk
 | `--sd-prompt` | | Descreve o cenário para ajudar o SD |
 | `--sd-max-scene N` | 0 | Gera um fundo novo a cada N frames em cenas longas |
 
+## FLUX.1 Fill (outpaint de alta qualidade)
+
+O FLUX.1 Fill [dev] tem acesso restrito no Hugging Face. Uma vez só:
+
+1. Aceite a licença em https://huggingface.co/black-forest-labs/FLUX.1-Fill-dev (é não comercial).
+2. Crie um token de leitura em https://huggingface.co/settings/tokens.
+3. Rode `.venv\Scripts\hf auth login` e cole o token.
+
+O primeiro uso baixa ~30 GB. O transformer roda em NF4, e o T5 reveza com ele na GPU (offload), então cabe nos 24 GB. Leva ~15–40 s por cena.
+
+## Aceleração
+
+- **TensorRT FP16 no Video Depth Anything:** na primeira vez para cada resolução, exporta para ONNX e gera a engine em `third_party/engines/` (alguns minutos para o vitl). Depois é carregada direto. Antes de usar, a engine é comparada com o PyTorch; se divergir mais de 3%, o programa avisa e continua no PyTorch.
+- **DIBR em kernel CUDA:** o algoritmo do `kWarp`/`kFill` do depth3d, compilado em tempo de execução pelo NVRTC (via CuPy, sem precisar de Visual Studio). Na primeira chamada é comparado com a versão PyTorch; se divergir, usa o PyTorch.
+
+Depois de baixar uma versão nova do projeto, rode `update_deps.bat`.
+
 ## Cache: ajustar sem recalcular
 
 Tudo fica em `filme_180_LR.vrcache/`:
 
 - `scenes.json`: cortes de cena;
 - `depth.npy`: profundidade de todos os frames (float16, 512 px de largura). Um filme de 2 h ocupa ~50 GB; use `--depth-width 384` para ~28 GB;
-- `bg/`: fundos do SD e suas profundidades.
+- `bg/`: fundos do SD/FLUX e suas profundidades (um conjunto por modelo e parâmetros).
 
 Mudou força 3D, FOV, resolução, outpaint ou 180/360? Só o render roda de novo. Para reaproveitar o cache com outro nome de saída, use `--cache pasta`.
 

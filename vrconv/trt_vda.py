@@ -1,0 +1,118 @@
+"""Video Depth Anything em TensorRT FP16.
+
+O VDA processa janelas fixas de 32 frames numa resolucao fixa por video, entao cabe numa
+engine estatica. Na 1a vez para cada (modelo, resolucao): export ONNX -> build TensorRT
+(alguns minutos para o vitl) -> engine salva em third_party/engines/. Depois, carrega direto.
+
+Seguranca: logo depois de carregar, compara a saida da engine com a do PyTorch na 1a janela.
+Se divergir (erro relativo > 3%), avisa e continua no PyTorch.
+"""
+from __future__ import annotations
+
+import os
+import time
+
+import torch
+
+
+def available() -> bool:
+    try:
+        import tensorrt  # noqa: F401
+        return torch.cuda.is_available()
+    except Exception:
+        return False
+
+
+class TRTRunner:
+    def __init__(self, engine_path: str):
+        import tensorrt as trt
+        self.trt = trt
+        self.logger = trt.Logger(trt.Logger.WARNING)
+        with open(engine_path, "rb") as f:
+            self.engine = trt.Runtime(self.logger).deserialize_cuda_engine(f.read())
+        if self.engine is None:
+            raise RuntimeError("engine invalida (versao do TensorRT mudou? apague o arquivo)")
+        self.ctx = self.engine.create_execution_context()
+        names = [self.engine.get_tensor_name(i) for i in range(self.engine.num_io_tensors)]
+        self.inp = next(n for n in names if self.engine.get_tensor_mode(n) == trt.TensorIOMode.INPUT)
+        self.out = next(n for n in names if self.engine.get_tensor_mode(n) == trt.TensorIOMode.OUTPUT)
+        self.in_shape = tuple(self.engine.get_tensor_shape(self.inp))
+        self.out_shape = tuple(self.engine.get_tensor_shape(self.out))
+
+    @torch.no_grad()
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        x = x.float().contiguous()
+        assert tuple(x.shape) == self.in_shape, f"engine {self.in_shape} != entrada {tuple(x.shape)}"
+        y = torch.empty(self.out_shape, device=x.device, dtype=torch.float32)
+        self.ctx.set_tensor_address(self.inp, x.data_ptr())
+        self.ctx.set_tensor_address(self.out, y.data_ptr())
+        if not self.ctx.execute_async_v3(torch.cuda.current_stream().cuda_stream):
+            raise RuntimeError("execucao TensorRT falhou")
+        return y
+
+
+def build_engine(model, x: torch.Tensor, onnx_path: str, engine_path: str, workspace_gb: int = 8):
+    import tensorrt as trt
+    t0 = time.time()
+    print(f"      TensorRT: exportando ONNX {tuple(x.shape)} (1a vez, alguns minutos)...")
+    with torch.inference_mode():
+        torch.onnx.export(model, x.float(), onnx_path, input_names=["frames"], output_names=["depth"],
+                          opset_version=17, dynamo=False)
+    torch.cuda.empty_cache()
+    print("      TensorRT: gerando engine FP16...")
+    logger = trt.Logger(trt.Logger.WARNING)
+    builder = trt.Builder(logger)
+    network = builder.create_network(0)
+    parser = trt.OnnxParser(network, logger)
+    if not parser.parse_from_file(onnx_path):
+        errs = "\n".join(str(parser.get_error(i)) for i in range(parser.num_errors))
+        raise RuntimeError(f"ONNX invalido para o TensorRT:\n{errs}")
+    cfg = builder.create_builder_config()
+    cfg.set_flag(trt.BuilderFlag.FP16)
+    cfg.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, workspace_gb << 30)
+    ser = builder.build_serialized_network(network, cfg)
+    if ser is None:
+        raise RuntimeError("build da engine falhou")
+    with open(engine_path, "wb") as f:
+        f.write(ser)
+    for p in (onnx_path, onnx_path + ".data"):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+    print(f"      TensorRT: engine pronta em {time.time() - t0:.0f} s -> {engine_path}")
+
+
+def attach(model, engine_dir: str, tag: str, check_tol: float = 0.03):
+    """Troca model.forward por uma versao TensorRT criada sob demanda (na 1a janela)."""
+    torch_forward = model.forward
+    state = {"runner": None, "failed": False}
+
+    def forward(x):
+        if state["failed"]:
+            return torch_forward(x)
+        if state["runner"] is None:
+            try:
+                os.makedirs(engine_dir, exist_ok=True)
+                shape = "x".join(str(v) for v in x.shape[1:])
+                eng = os.path.join(engine_dir, f"vda_{tag}_{shape}.engine")
+                if not os.path.isfile(eng):
+                    build_engine(model, x, eng[:-7] + ".onnx", eng)
+                runner = TRTRunner(eng)
+                with torch.autocast("cuda", enabled=False):
+                    ref = torch_forward(x.float()).float()
+                out = runner(x)
+                err = ((out - ref).abs().mean() / (ref.abs().mean() + 1e-6)).item()
+                if not err < check_tol:
+                    raise RuntimeError(f"saida diverge do PyTorch (erro relativo {err:.3f})")
+                print(f"      TensorRT FP16 ativo (erro relativo vs PyTorch: {err:.4f})")
+                state["runner"] = runner
+                return out
+            except Exception as e:
+                print(f"AVISO: TensorRT indisponivel, usando PyTorch. Motivo: {e}")
+                state["failed"] = True
+                torch.cuda.empty_cache()
+                return torch_forward(x)
+        return state["runner"](x)
+
+    model.forward = forward

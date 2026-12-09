@@ -27,7 +27,7 @@ from .config import Config
 from .depth import VDA, SceneDepthWriter, guided_upsample, scene_ranges
 from .projection import Projector, compose
 from .scenes import detect
-from .stereo import render_stereo
+from .stereo_cuda import get_dibr
 from .video_io import Reader, Writer, need, probe, rgb_to_yuv420
 
 
@@ -113,7 +113,7 @@ class Converter:
         dfps = float(self.info.fps) / step
         print(f"[2/4] Profundidade (Video Depth Anything {c.encoder}, {dw}x{dh}, {dfps:.2f} fps"
               f"{' (1 a cada ' + str(step) + ' frames, interpolado no render)' if step > 1 else ''})...")
-        vda = VDA(c.vda_repo, c.encoder, c.vda_ckpt, c.input_size, self.dev, c.fp32)
+        vda = VDA(c.vda_repo, c.encoder, c.vda_ckpt, c.input_size, self.dev, c.fp32, trt=c.trt)
         out = np.lib.format.open_memmap(p, mode="w+", dtype=np.float16, shape=(m, dh, dw))
         iw = min(c.depth_infer_width, self.info.w)
         ih = _even(iw * self.info.h / self.info.w)
@@ -135,17 +135,24 @@ class Converter:
         c = self.cfg
         bg_dir = os.path.join(self.cache, "bg")
         os.makedirs(bg_dir, exist_ok=True)
-        h = hashlib.md5(f"{c.sd_model}|{c.sd_prompt}|{c.sd_negative}|{c.sd_lightning}|{c.sd_steps}".encode())
+        if c.outpaint == "flux":
+            spec = f"flux|{c.flux_model}|{c.flux_quant}|{c.flux_steps}|{c.flux_guidance}|{c.sd_prompt}|{c.outpaint_mp}"
+        else:
+            spec = f"sd|{c.sd_model}|{c.sd_prompt}|{c.sd_negative}|{c.sd_lightning}|{c.sd_steps}|{c.outpaint_mp}"
+        h = hashlib.md5(spec.encode())
         tag = f"{g.cw}x{g.ch}_{g.fw}_{c.sd_seed}_{h.hexdigest()[:8]}"
         todo = [i for i in range(len(scenes))
                 if not os.path.isfile(os.path.join(bg_dir, f"{tag}_{i:05d}_disp.npy"))]
         if not todo:
             return bg_dir, tag
-        print(f"[3/4] Outpainting SD em {len(todo)} cenas...")
+        print(f"[3/4] Outpainting {'FLUX.1 Fill' if c.outpaint == 'flux' else 'SDXL'} em {len(todo)} cenas...")
         from PIL import Image
-        from .outpaint import SDOutpainter
+        from .outpaint import FluxOutpainter, SDOutpainter
 
-        sd = SDOutpainter(c.sd_model, c.sd_steps, c.sd_guidance, c.sd_lightning, self.dev, c.sd_compile)
+        if c.outpaint == "flux":
+            sd = FluxOutpainter(c.flux_model, c.flux_steps, c.flux_guidance, c.flux_quant, self.dev)
+        else:
+            sd = SDOutpainter(c.sd_model, c.sd_steps, c.sd_guidance, c.sd_lightning, self.dev, c.sd_compile)
         fps = float(self.info.fps)
         for i in tqdm(todo, unit="cena", leave=False):
             s, e = scenes[i]
@@ -153,13 +160,13 @@ class Converter:
             fr = grab_frame(c.input, k / fps, g.fw, g.fh)
             f = torch.from_numpy(fr.copy()).to(self.dev).permute(2, 0, 1).float() / 255
             d = self._disp(raw, k, i, f)
-            bg = sd.generate(f, d, g, c.sd_prompt, c.sd_negative, c.sd_seed + i)
+            bg = sd.generate(f, d, g, c.sd_prompt, c.sd_negative, c.sd_seed + i, c.outpaint_mp)
             Image.fromarray((bg * 255).round().byte().permute(1, 2, 0).cpu().numpy()).save(
                 os.path.join(bg_dir, f"{tag}_{i:05d}.png"))
         sd.unload()
 
         print("      profundidade dos fundos...")
-        vda = VDA(c.vda_repo, c.encoder, c.vda_ckpt, c.input_size, self.dev, c.fp32)
+        vda = VDA(c.vda_repo, c.encoder, c.vda_ckpt, c.input_size, self.dev, c.fp32, trt=False)
         for i in tqdm(todo, unit="cena", leave=False):
             s, e = scenes[i]
             k = (s + e) // 2
@@ -237,7 +244,7 @@ class Converter:
         print(f"Canvas {g.cw}x{g.ch} (frame {g.fw}x{g.fh}) | FOV {c.src_fov} -> {c.canvas_fov} graus")
 
         bg_dir = tag = None
-        if c.outpaint == "sd":
+        if c.outpaint in ("sd", "flux"):
             bg_dir, tag = self.backgrounds(scenes, raw, ranges, g, fmask)
 
         proj = Projector(c.mode, c.eye_res, c.canvas_fov if c.canvas_fov > c.src_fov else c.src_fov,
@@ -251,6 +258,7 @@ class Converter:
         max_disp = c.divergence / 100.0 * g.fw
         total = min(n, c.max_frames) if c.max_frames else n
 
+        dibr = get_dibr(c.dibr)
         cur_scene, bg, bg_disp = -1, None, None
         t0 = time.time()
         rd = Reader(c.input, self.info.w, self.info.h, self.info.fps, hwaccel=c.hwaccel, limit=c.max_frames)
@@ -264,7 +272,7 @@ class Converter:
                                   antialias=g.fw < self.info.w)[0].clamp(0, 1)
                 d = self._disp(raw, min(i, n - 1), si, f).to(self.dt)
 
-                if c.outpaint == "sd":
+                if c.outpaint in ("sd", "flux"):
                     if si != cur_scene:
                         from PIL import Image
                         cur_scene = si
@@ -281,7 +289,7 @@ class Converter:
                 else:
                     canv, cd = cv.black(f, d, g, fmask)
 
-                eyes = render_stereo(canv, cd, max_disp, c.convergence, c.swap)
+                eyes = dibr(canv, cd, max_disp, c.convergence, c.swap)
                 out = compose(proj(eyes.to(self.dt)), c.mode)
                 wr.write(rgb_to_yuv420(out, c.ten_bit))
         code = wr.close()

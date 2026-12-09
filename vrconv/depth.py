@@ -46,7 +46,7 @@ def _patch_vda():
 
 class VDA:
     def __init__(self, repo: str, encoder: str = "vitl", ckpt: str | None = None,
-                 input_size: int = 518, device: str = "cuda", fp32: bool = False):
+                 input_size: int = 518, device: str = "cuda", fp32: bool = False, trt: bool = True):
         repo = os.path.abspath(repo)
         if repo not in sys.path:
             sys.path.insert(0, repo)
@@ -68,6 +68,14 @@ class VDA:
         self.model = VideoDepthAnything(**CONFIGS[encoder])
         self.model.load_state_dict(torch.load(ckpt, map_location="cpu"), strict=True)
         self.model = self.model.to(device).eval()
+        if trt and device == "cuda":
+            from . import trt_vda
+            if trt_vda.available():
+                import tensorrt
+                tag = f"{encoder}_trt{tensorrt.__version__.split('.')[0]}{tensorrt.__version__.split('.')[1]}"
+                trt_vda.attach(self.model, os.path.join(os.path.dirname(repo), "engines"), tag)
+            else:
+                print("      (TensorRT nao instalado: profundidade em PyTorch)")
         self.device, self.input_size, self.fp32 = device, input_size, fp32
 
     @torch.no_grad()

@@ -18,7 +18,8 @@ class Config:
     max_canvas_w: int = 6144
     feather: float = 0.03             # costura frame/periferia (fracao da largura do frame)
     falloff: float = 25.0             # graus para a periferia escurecer fora do canvas
-    outpaint: str = "ambient"         # none | ambient | sd
+    outpaint: str = "ambient"         # none | ambient | sd | flux
+    outpaint_mp: float = 1.5          # megapixels do fundo gerado (antes de ampliar)
     # 3D
     divergence: float = 3.0           # paralaxe maxima, % da largura do frame
     convergence: float = 0.0          # 0 = fundo no infinito (recomendado em VR)
@@ -30,6 +31,8 @@ class Config:
     vda_ckpt: str | None = None
     input_size: int = 518
     fp32: bool = False
+    trt: bool = True                  # VDA em TensorRT FP16 (volta ao PyTorch se falhar)
+    dibr: str = "auto"                # auto | cuda | torch
     depth_width: int = 512            # resolucao guardada no cache
     depth_infer_width: int = 960      # resolucao dos frames entregues ao VDA
     depth_fps: float = 30.0           # teto de fps da profundidade (0 = todos os frames)
@@ -46,6 +49,10 @@ class Config:
     sd_prompt: str = "seamless continuation of the same scene, same lighting, same style, highly detailed"
     sd_negative: str = "frame, border, text, watermark, people, blurry, distorted"
     sd_seed: int = 1234
+    flux_model: str = "black-forest-labs/FLUX.1-Fill-dev"
+    flux_steps: int = 28
+    flux_guidance: float = 30.0
+    flux_quant: str = "nf4"           # nf4 (cabe na 4090) | bf16 (offload, mais lento)
     sd_max_scene: int = 0             # >0: quebra cenas longas (novo fundo a cada N frames)
     # saida
     ten_bit: bool = False
@@ -71,7 +78,7 @@ def parse(argv=None) -> Config:
     a("--max-canvas-w", type=int, default=d.max_canvas_w)
     a("--feather", type=float, default=d.feather)
     a("--falloff", type=float, default=d.falloff)
-    a("--outpaint", choices=["none", "ambient", "sd"], default=d.outpaint)
+    a("--outpaint", choices=["none", "ambient", "sd", "flux"], default=d.outpaint)
     a("--divergence", type=float, default=d.divergence, help="forca 3D, %% da largura do frame")
     a("--convergence", type=float, default=d.convergence)
     a("--depth-curve", type=float, default=d.depth_curve)
@@ -81,6 +88,8 @@ def parse(argv=None) -> Config:
     a("--vda-ckpt", default=None)
     a("--input-size", type=int, default=d.input_size)
     a("--fp32", action="store_true")
+    a("--no-trt", dest="trt", action="store_false", help="profundidade em PyTorch puro")
+    a("--dibr", choices=["auto", "cuda", "torch"], default=d.dibr, help="DIBR em kernel CUDA (CuPy) ou PyTorch")
     a("--depth-width", type=int, default=d.depth_width)
     a("--depth-infer-width", type=int, default=d.depth_infer_width)
     a("--depth-fps", type=float, default=d.depth_fps, help="teto de fps da profundidade; o resto e interpolado (0 = todos)")
@@ -93,9 +102,14 @@ def parse(argv=None) -> Config:
     a("--sd-guidance", type=float, default=d.sd_guidance)
     a("--sd-lightning", action="store_true", help="LoRA SDXL-Lightning 8 passos (mais rapido)")
     a("--sd-compile", action="store_true", help="torch.compile no UNet (1a cena lenta, depois mais rapido)")
-    a("--sd-prompt", default=d.sd_prompt)
+    a("--prompt", "--sd-prompt", dest="sd_prompt", default=d.sd_prompt, help="descricao do cenario (SD e FLUX)")
     a("--sd-negative", default=d.sd_negative)
     a("--sd-seed", type=int, default=d.sd_seed)
+    a("--outpaint-mp", type=float, default=d.outpaint_mp, help="megapixels do fundo gerado")
+    a("--flux-model", default=d.flux_model)
+    a("--flux-steps", type=int, default=d.flux_steps)
+    a("--flux-guidance", type=float, default=d.flux_guidance)
+    a("--flux-quant", choices=["nf4", "bf16"], default=d.flux_quant)
     a("--sd-max-scene", type=int, default=d.sd_max_scene)
     a("--10bit", dest="ten_bit", action="store_true", help="HEVC Main10")
     a("--cq", type=int, default=d.cq)

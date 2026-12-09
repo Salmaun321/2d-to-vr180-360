@@ -13,14 +13,20 @@ Conversor **offline** de vídeo 2D para **VR180 SBS** ou **VR360 TB**, em Python
 
 1. **Cenas** (`scenes.py`): miniaturas 64x36 cinza, corte = histograma + diferença de imagem. Cache em `scenes.json`.
 2. **Profundidade** (`depth.py`): Video Depth Anything (repo em `third_party/`), por cena, blocos de 96 frames com 16 sobrepostos e alinhamento afim entre blocos. Nos cortes, o alinhamento recomeça. Cache em memmap `depth.npy` float16 (N, dh, 512).
+   - **Teto de fps:** `--depth-fps 30`: em vídeo de 60 fps, calcula 1 a cada 2 frames (filtro `select` no ffmpeg) e interpola no render, sem misturar cenas (`_plan_depth`/`_raw_at`).
    - **Normalização:** percentis 2–98 por cena (fixos na cena, sem "respirar") e `--depth-curve`.
    - **Upsample:** guiado pela cor, porte do `kUpsample` do depth3d.
-3. **Fundos SD** (`outpaint.py`, só `--outpaint sd`): SDXL inpainting (diffusers) em ~1,5 MP no frame do meio de cada cena, iniciado pela extensão ambiente com strength 0.99. A profundidade do fundo vem do VDA e é alinhada à do frame numa faixa junto à borda (`canvas.align_disp`).
+3. **Fundos gerados** (`outpaint.py`, `--outpaint flux` ou `sd`): um fundo por cena, no frame do meio, em ~1,5 MP (`--outpaint-mp`), iniciado pela extensão ambiente, com a máscara entrando 2% no frame.
+   - **FLUX.1 Fill [dev]:** `FluxFillPipeline`, transformer NF4 (bitsandbytes) + `enable_model_cpu_offload`, 28 passos, guidance 30. Modelo com acesso restrito (login no HF).
+   - **SDXL inpainting:** strength 0.99. A profundidade do fundo vem do VDA e é alinhada à do frame numa faixa junto à borda (`canvas.align_disp`).
 4. **Render:**
    - **Canvas** (`canvas.py`): `Geometry.build` calcula o tamanho do canvas pela densidade que o equiretangular precisa no centro (eye_res/π px por radiano). O frame fica no centro com costura suave; a periferia é ambiente, SD ou preta.
-   - **DIBR** (`stereo.py`): porte vetorizado de `kWarp`/`kFill` (z-buffer int64 com `scatter_reduce amax`, buracos pelo lado do fundo com `cummax`/`cummin`, correção do contorno escuro de 2,5 px, desfoque vertical de 5 taps).
+   - **DIBR CUDA** (`stereo_cuda.py`): kWarp/kFill em CUDA C compilados pelo NVRTC (CuPy). `get_dibr("auto")` faz um auto-teste contra o PyTorch na 1a chamada. `tests/test_cuda_emu.py` compila o mesmo código como C++ na CPU e compara (garante a lógica sem GPU).
+   - **DIBR referência** (`stereo.py`): porte vetorizado de `kWarp`/`kFill` (z-buffer int64 com `scatter_reduce amax`, buracos pelo lado do fundo com `cummax`/`cummin`, correção do contorno escuro de 2,5 px, desfoque vertical de 5 taps).
    - **Projeção** (`projection.py`): plano → equiretangular. Fora do canvas entra o ambiente angular, que escurece com `--falloff`.
-   - **Encode** (`video_io.py`): YUV feito na GPU (yuv420p ou p010le), pipe para `ffmpeg hevc_nvenc` com o áudio do original copiado.
+   - **Encode** (`video_io.py`): YUV feito na GPU (yuv420p ou p010le), pipe para `ffmpeg hevc_nvenc` com o áudio do original copiado (sem `-shortest`, que cortava frames; no preview o áudio é cortado com `-t`).
+   - **Metadados** (`spatial.py`): caixas `st3d` + `sv3d/equi` (180: limites esquerdo/direito de 25%) injetadas no MP4 depois do encode, ajustando `stco`/`co64`.
+   - **depth3d:** o usuário alterou o app do Pico para tocar VR180/360; antes, `LR` + proporção 2:1 era tratado como Half-SBS.
 
 ## 3. Convenções de estéreo
 
@@ -28,10 +34,16 @@ Conversor **offline** de vídeo 2D para **VR180 SBS** ou **VR360 TB**, em Python
 - Em VR, `conv = 0`: o mais distante fica no infinito (disparidade 0). Valores maiores geram divergência.
 - `max_disp = divergence% * largura do frame no canvas`.
 
+## 3b. TensorRT (`trt_vda.py`)
+
+Troca `model.forward` do VDA por uma engine TensorRT FP16 estática (1, 32, 3, H, W), criada sob demanda na 1a janela: export ONNX (opset 17, atenção SDPA) → build FP16 → `third_party/engines/vda_<enc>_trt<versão>_<forma>.engine`. Comparação com o PyTorch na 1a janela; erro relativo > 3% → volta ao PyTorch. O export foi validado aqui com onnxruntime (erro de 2e-6); o build e a execução TensorRT só foram testados no PC do usuário.
+
+**Atenção do VDA:** sem xFormers, a atenção original monta a matriz inteira e estoura a VRAM (o Windows usa a RAM pelo PCIe, ~50× mais lento). `depth._patch_vda` troca por `scaled_dot_product_attention`.
+
 ## 4. Arquivos
 
 - `vrconv/config.py`: dataclass `Config` + argparse (todas as opções e padrões).
-- `install.bat`, `convert_vr180.bat`, `convert_vr180_sd.bat`, `convert_vr360.bat`, `preview_10s.bat`: CRLF via `.gitattributes`.
+- `install.bat`, `update_deps.bat`, `convert_vr180.bat`, `convert_vr180_sd.bat`, `convert_vr180_flux.bat`, `convert_vr360.bat`, `preview_10s.bat`: CRLF via `.gitattributes`.
 - `tools/download_models.py`: checkpoints vitl/vits do Hugging Face.
 - `tests/`: CPU. `test_e2e.py` usa VDA falso + libx265.
 - `.github/workflows/tests.yml`: pytest na CPU.
@@ -42,8 +54,9 @@ Linux sem GPU: só os testes de CPU rodam aqui. Nunca foi executado numa GPU rea
 
 ## 6. Ideias ainda não feitas
 
-- TensorRT para o VDA (o depth3d já tem export ONNX e build de engine para o DA V2).
-- Kernels CUDA/Triton para o DIBR, se o render ficar lento.
+- Legenda automática da cena (Florence-2) como prompt do FLUX.
+- Canvas e projeção também em kernel CUDA.
+
 - Fundo SD reprojetado pelo movimento de câmera (homografia por optical flow) em vez de fundo parado.
 - Batch de frames no render; decodificação direto para a GPU (PyNvVideoCodec) para tirar o pipe da entrada.
 - Injeção de metadados esféricos (sv3d/st3d) no MP4.

@@ -8,9 +8,16 @@ easydict
 imageio
 matplotlib
 # outpaint SD (--outpaint sd)
-diffusers>=0.31
+diffusers>=0.32
 transformers>=4.44
 accelerate
 safetensors
 huggingface_hub
 peft
+bitsandbytes          # FLUX em NF4
+# aceleracao (opcionais: se faltarem, volta para o PyTorch)
+tensorrt-cu12         # Video Depth Anything em TensorRT FP16
+onnx
+onnxscript
+cupy-cuda12x          # kernel CUDA do DIBR (compilado pelo NVRTC)
+nvidia-cuda-nvrtc-cu12

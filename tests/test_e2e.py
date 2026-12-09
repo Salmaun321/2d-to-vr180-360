@@ -47,3 +47,34 @@ def probe_frames(path):
     out = subprocess.run(["ffprobe", "-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries",
                           "stream=nb_read_frames", "-of", "csv=p=0", path], capture_output=True, text=True).stdout
     return int(out.strip().strip(","))
+
+
+def test_end_to_end_flux_backend(tmp_path, monkeypatch):
+    """Caminho do --outpaint flux com um gerador falso (devolve a imagem inicial)."""
+    import torch
+    from vrconv import outpaint
+
+    class FakeFlux:
+        multiple = 16
+
+        def __init__(self, *a, **k):
+            pass
+
+        def generate(self, frame, disp, g, prompt, negative, seed, target_mp=1.5):
+            img, mask, sw, sh = outpaint.prepare(frame, disp, g, target_mp, 16)
+            assert sw % 16 == 0 and sh % 16 == 0 and mask.size == (sw, sh)
+            return outpaint.finish(img, g, frame.device)
+
+        def unload(self):
+            pass
+
+    src = str(tmp_path / "in.mp4")
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=12:duration=2",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", src], check=True)
+    monkeypatch.setattr(pipeline, "VDA", FakeVDA)
+    monkeypatch.setattr(outpaint, "FluxOutpainter", FakeFlux)
+    out = str(tmp_path / "out.mp4")
+    cfg = parse([src, "-o", out, "--eye-res", "256", "--no-hwaccel", "--codec", "libx265", "--outpaint", "flux",
+                 "--outpaint-mp", "0.05", "--depth-width", "64", "--depth-infer-width", "160"])
+    assert pipeline.Converter(cfg).run() == 0
+    assert any(f.endswith("_disp.npy") for f in os.listdir(os.path.join(tmp_path, "out.vrcache", "bg")))
