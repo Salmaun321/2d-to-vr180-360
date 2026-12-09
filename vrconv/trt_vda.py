@@ -15,6 +15,38 @@ import time
 import torch
 
 
+_cudart = None
+
+
+def clear_cuda_error():
+    """Le (e zera) o ultimo erro do runtime CUDA. O TensorRT deixa um cudaErrorNotReady 'pendurado'
+    (de uma consulta interna de stream) e o PyTorch o pega na proxima operacao como se fosse falha."""
+    global _cudart
+    if _cudart is None:
+        import ctypes
+        import glob
+        names = []
+        lib = os.path.join(os.path.dirname(torch.__file__), "lib")
+        names += glob.glob(os.path.join(lib, "cudart64_*.dll")) + glob.glob(os.path.join(lib, "libcudart.so*"))
+        try:
+            import nvidia.cuda_runtime as ncr  # roda do pip (nvidia-cuda-runtime-cu12)
+            base = os.path.dirname(ncr.__file__)
+            names += glob.glob(os.path.join(base, "bin", "cudart64_*.dll")) + \
+                glob.glob(os.path.join(base, "lib", "libcudart.so*"))
+        except Exception:
+            pass
+        names += ["cudart64_12.dll", "libcudart.so.12", "libcudart.so"]
+        _cudart = False
+        for n in names:
+            try:
+                _cudart = ctypes.CDLL(n)
+                break
+            except OSError:
+                continue
+    if _cudart:
+        _cudart.cudaGetLastError()
+
+
 def available() -> bool:
     try:
         import tensorrt  # noqa: F401
@@ -41,15 +73,23 @@ class TRTRunner:
         dt = {trt.DataType.FLOAT: torch.float32, trt.DataType.HALF: torch.float16}
         self.in_dtype = dt[self.engine.get_tensor_dtype(self.inp)]
         self.out_dtype = dt[self.engine.get_tensor_dtype(self.out)]
+        self.stream = torch.cuda.Stream()   # stream proprio: o stream padrao forca sincronizacoes no TensorRT
 
     @torch.no_grad()
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         x = x.to(self.in_dtype).contiguous()
         assert tuple(x.shape) == self.in_shape, f"engine {self.in_shape} != entrada {tuple(x.shape)}"
         y = torch.empty(self.out_shape, device=x.device, dtype=self.out_dtype)
+        cur = torch.cuda.current_stream()
+        self.stream.wait_stream(cur)
         self.ctx.set_tensor_address(self.inp, x.data_ptr())
         self.ctx.set_tensor_address(self.out, y.data_ptr())
-        if not self.ctx.execute_async_v3(torch.cuda.current_stream().cuda_stream):
+        ok = self.ctx.execute_async_v3(self.stream.cuda_stream)
+        x.record_stream(self.stream)
+        y.record_stream(self.stream)
+        cur.wait_stream(self.stream)
+        clear_cuda_error()
+        if not ok:
             raise RuntimeError("execucao TensorRT falhou")
         return y.float()
 
@@ -157,7 +197,8 @@ def attach(model, engine_dir: str, tag: str, check_tol: float = 0.03):
                 state["runner"] = runner
                 return out
             except Exception as e:
-                print(f"AVISO: TensorRT indisponivel, usando PyTorch. Motivo: {e}")
+                clear_cuda_error()
+                print(f"AVISO: TensorRT indisponivel, usando PyTorch. Motivo: {str(e).splitlines()[0]}")
                 state["failed"] = True
                 torch.cuda.empty_cache()
                 return torch_forward(x)
