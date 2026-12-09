@@ -36,7 +36,11 @@ Conversor **offline** de vídeo 2D para **VR180 SBS** ou **VR360 TB**, em Python
 
 ## 3b. TensorRT (`trt_vda.py`)
 
-Troca `model.forward` do VDA por uma engine TensorRT FP16 estática (1, 32, 3, H, W), criada sob demanda na 1a janela: export ONNX (opset 17, atenção SDPA) → build FP16 → `third_party/engines/vda_<enc>_trt<versão>_<forma>.engine`. Comparação com o PyTorch na 1a janela; erro relativo > 3% → volta ao PyTorch. O export foi validado aqui com onnxruntime (erro de 2e-6); o build e a execução TensorRT só foram testados no PC do usuário.
+Troca `model.forward` do VDA por uma engine TensorRT FP16 estática (1, 32, 3, H, W), criada sob demanda na 1a janela: export ONNX (opset 17, atenção SDPA) → build FP16 → `third_party/engines/vda_<enc>_trt<versão>_<forma>.engine`. Comparação com o PyTorch na 1a janela; erro relativo > 3% → volta ao PyTorch. O export foi validado aqui com onnxruntime (erro de 2e-6); o build e a execução TensorRT só rodam no PC do usuário.
+- **TensorRT 11** (o pip instala o 11.5): não tem `BuilderFlag.FP16`; as redes são *strongly typed*. O ONNX é exportado sob `torch.autocast` FP16 (precisão mista gravada no grafo, 0,06% de erro vs FP32 no onnxruntime). No TensorRT 10, export FP32 + flag FP16.
+- O export usa `_Export` (chama `type(model).forward`), porque `model.forward` da instância é o substituto TensorRT (antes dava recursão: `GLOBALS.in_onnx_export must be False`).
+- O `onnxconverter-common` (float16) quebra neste grafo; não usar.
+- Primeira medição no PC (PyTorch, sem TensorRT): profundidade vitl 5,7 fps (11,5 fps do vídeo de 60). Render VR180 5760x2880 com DIBR CUDA: 27,6 fps.
 
 **Atenção do VDA:** sem xFormers, a atenção original monta a matriz inteira e estoura a VRAM (o Windows usa a RAM pelo PCIe, ~50× mais lento). `depth._patch_vda` troca por `scaled_dot_product_attention`.
 

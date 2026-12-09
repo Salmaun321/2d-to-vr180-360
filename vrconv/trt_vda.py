@@ -38,37 +38,65 @@ class TRTRunner:
         self.out = next(n for n in names if self.engine.get_tensor_mode(n) == trt.TensorIOMode.OUTPUT)
         self.in_shape = tuple(self.engine.get_tensor_shape(self.inp))
         self.out_shape = tuple(self.engine.get_tensor_shape(self.out))
+        dt = {trt.DataType.FLOAT: torch.float32, trt.DataType.HALF: torch.float16}
+        self.in_dtype = dt[self.engine.get_tensor_dtype(self.inp)]
+        self.out_dtype = dt[self.engine.get_tensor_dtype(self.out)]
 
     @torch.no_grad()
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
-        x = x.float().contiguous()
+        x = x.to(self.in_dtype).contiguous()
         assert tuple(x.shape) == self.in_shape, f"engine {self.in_shape} != entrada {tuple(x.shape)}"
-        y = torch.empty(self.out_shape, device=x.device, dtype=torch.float32)
+        y = torch.empty(self.out_shape, device=x.device, dtype=self.out_dtype)
         self.ctx.set_tensor_address(self.inp, x.data_ptr())
         self.ctx.set_tensor_address(self.out, y.data_ptr())
         if not self.ctx.execute_async_v3(torch.cuda.current_stream().cuda_stream):
             raise RuntimeError("execucao TensorRT falhou")
-        return y
+        return y.float()
+
+
+class _Export(torch.nn.Module):
+    """Chama o forward ORIGINAL da classe: model.forward da instancia e o substituto TensorRT."""
+
+    def __init__(self, model):
+        super().__init__()
+        self.m = model
+
+    def forward(self, x):
+        return type(self.m).forward(self.m, x)
 
 
 def build_engine(model, x: torch.Tensor, onnx_path: str, engine_path: str, workspace_gb: int = 8):
+    import warnings
+
     import tensorrt as trt
     t0 = time.time()
-    print(f"      TensorRT: exportando ONNX {tuple(x.shape)} (1a vez, alguns minutos)...")
-    with torch.inference_mode():
-        torch.onnx.export(model, x.float(), onnx_path, input_names=["frames"], output_names=["depth"],
-                          opset_version=17, dynamo=False)
+    # TensorRT 10: rede FP32 + flag FP16 (o TensorRT escolhe a precisao por camada).
+    # TensorRT 11+: a flag FP16 nao existe mais (rede "strongly typed"): a precisao vem do ONNX,
+    # que entao e exportado com autocast FP16 (FP16 nas multiplicacoes, FP32 em LayerNorm/Softmax),
+    # a mesma precisao mista que o VDA usa no PyTorch.
+    weak = hasattr(trt.BuilderFlag, "FP16")
+    shape = tuple(int(v) for v in x.shape)
+    print(f"      TensorRT {trt.__version__}: exportando ONNX {shape} (1a vez, alguns minutos)...")
+    with torch.inference_mode(), warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with torch.autocast("cuda", dtype=torch.float16, enabled=not weak):
+            torch.onnx.export(_Export(model), x.float(), onnx_path, input_names=["frames"],
+                              output_names=["depth"], opset_version=17, dynamo=False)
     torch.cuda.empty_cache()
     print("      TensorRT: gerando engine FP16...")
     logger = trt.Logger(trt.Logger.WARNING)
     builder = trt.Builder(logger)
-    network = builder.create_network(0)
+    flags = 0
+    if not weak and hasattr(trt.NetworkDefinitionCreationFlag, "STRONGLY_TYPED"):
+        flags = 1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED)
+    network = builder.create_network(flags)
     parser = trt.OnnxParser(network, logger)
     if not parser.parse_from_file(onnx_path):
         errs = "\n".join(str(parser.get_error(i)) for i in range(parser.num_errors))
         raise RuntimeError(f"ONNX invalido para o TensorRT:\n{errs}")
     cfg = builder.create_builder_config()
-    cfg.set_flag(trt.BuilderFlag.FP16)
+    if weak:
+        cfg.set_flag(trt.BuilderFlag.FP16)
     cfg.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, workspace_gb << 30)
     ser = builder.build_serialized_network(network, cfg)
     if ser is None:
@@ -94,7 +122,7 @@ def attach(model, engine_dir: str, tag: str, check_tol: float = 0.03):
         if state["runner"] is None:
             try:
                 os.makedirs(engine_dir, exist_ok=True)
-                shape = "x".join(str(v) for v in x.shape[1:])
+                shape = "x".join(str(int(v)) for v in x.shape[1:])
                 eng = os.path.join(engine_dir, f"vda_{tag}_{shape}.engine")
                 if not os.path.isfile(eng):
                     build_engine(model, x, eng[:-7] + ".onnx", eng)
