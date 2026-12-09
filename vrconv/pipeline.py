@@ -12,6 +12,7 @@ from __future__ import annotations
 import bisect
 import hashlib
 import json
+import math
 import os
 import subprocess
 import time
@@ -130,64 +131,86 @@ class Converter:
         _save_json(meta_p, {"key": key})
         return np.load(p, mmap_mode="r")
 
-    # ---------------------------------------------------------------- 3. fundos SD
-    def backgrounds(self, scenes, raw, ranges, g: cv.Geometry, fmask):
+    # ---------------------------------------------------------------- 3. periferia gerada (FLUX/SD)
+    def backgrounds(self, scenes, raw):
+        """Gera os quadros-chave da periferia no equiretangular. Retorna (pasta, tag, quadros-chave por cena)."""
+        from .sphere import SphereGen, align_to_frame, frame_size_for, from_pil, gen_size, keyframes, to_pil
+
         c = self.cfg
         bg_dir = os.path.join(self.cache, "bg")
         os.makedirs(bg_dir, exist_ok=True)
+        mult = 16 if c.outpaint == "flux" else 64
+        gw, gh = gen_size(c.mode, c.outpaint_mp, mult)
+        every = max(1, int(round(c.outpaint_every * float(self.info.fps))))
+        kfs = [keyframes(s, e, every) for s, e in scenes]
         if c.outpaint == "flux":
-            spec = f"flux|{c.flux_model}|{c.flux_quant}|{c.flux_steps}|{c.flux_guidance}|{c.sd_prompt}|{c.outpaint_mp}"
+            spec = f"flux|{c.flux_model}|{c.flux_quant}|{c.flux_steps}|{c.flux_guidance}"
         else:
-            spec = f"sd|{c.sd_model}|{c.sd_prompt}|{c.sd_negative}|{c.sd_lightning}|{c.sd_steps}|{c.outpaint_mp}"
-        h = hashlib.md5(spec.encode())
-        tag = f"{g.cw}x{g.ch}_{g.fw}_{c.sd_seed}_{h.hexdigest()[:8]}"
-        todo = [i for i in range(len(scenes))
-                if not os.path.isfile(os.path.join(bg_dir, f"{tag}_{i:05d}_disp.npy"))]
-        if not todo:
-            return bg_dir, tag
-        print(f"[3/4] Outpainting {'FLUX.1 Fill' if c.outpaint == 'flux' else 'SDXL'} em {len(todo)} cenas...")
+            spec = f"sd|{c.sd_model}|{c.sd_negative}|{c.sd_lightning}|{c.sd_steps}|{c.sd_guidance}"
+        spec += f"|{c.sd_prompt}|{c.mode}|{gw}x{gh}|{c.src_fov}|{every}|{c.outpaint_strength}|{c.sd_seed}"
+        tag = "eq_" + hashlib.md5(spec.encode()).hexdigest()[:10]
+        P = lambda si, k, ext: os.path.join(bg_dir, f"{tag}_{si:05d}_{k:07d}{ext}")
+
+        todo_gen = [si for si in range(len(scenes)) if any(not os.path.isfile(P(si, k, ".png")) for k in kfs[si])]
+        todo_d = [si for si in range(len(scenes)) if any(not os.path.isfile(P(si, k, "_disp.npy")) for k in kfs[si])]
+        if not todo_d:
+            return bg_dir, tag, kfs
+        fw, fh = frame_size_for(gw, c.mode, c.src_fov, self.info.w / self.info.h)
+        sg = SphereGen(c.mode, gw, gh, c.src_fov, fw, fh, self.dev)
+        want = {k: si for si in todo_d for k in kfs[si]}
+
+        # frames dos quadros-chave (decodificados em baixa resolucao numa passada so)
+        frames = {}
+        for i, fr in enumerate(Reader(c.input, fw, fh, self.info.fps, hwaccel=c.hwaccel, prefetch=64,
+                                      limit=c.max_frames)):
+            if i in want:
+                frames[i] = torch.from_numpy(fr.copy()).to(self.dev).permute(2, 0, 1).float() / 255
         from PIL import Image
-        from .outpaint import FluxOutpainter, SDOutpainter
 
-        if c.outpaint == "flux":
-            sd = FluxOutpainter(c.flux_model, c.flux_steps, c.flux_guidance, c.flux_quant, self.dev)
-        else:
-            sd = SDOutpainter(c.sd_model, c.sd_steps, c.sd_guidance, c.sd_lightning, self.dev, c.sd_compile)
-        fps = float(self.info.fps)
-        for i in tqdm(todo, unit="cena", leave=False):
-            s, e = scenes[i]
-            k = (s + e) // 2
-            fr = grab_frame(c.input, k / fps, g.fw, g.fh)
-            f = torch.from_numpy(fr.copy()).to(self.dev).permute(2, 0, 1).float() / 255
-            d = self._disp(raw, k, i, f)
-            bg = sd.generate(f, d, g, c.sd_prompt, c.sd_negative, c.sd_seed + i, c.outpaint_mp)
-            Image.fromarray((bg * 255).round().byte().permute(1, 2, 0).cpu().numpy()).save(
-                os.path.join(bg_dir, f"{tag}_{i:05d}.png"))
-        sd.unload()
+        if todo_gen:
+            n_kf = sum(len(kfs[si]) for si in todo_gen)
+            name = "FLUX.1 Fill" if c.outpaint == "flux" else "SDXL"
+            print(f"[3/4] Periferia {name}: {n_kf} quadros-chave (1 a cada {every} frames) em {gw}x{gh}...")
+            from .outpaint import FluxOutpainter, SDOutpainter
+            if c.outpaint == "flux":
+                gen = FluxOutpainter(c.flux_model, c.flux_steps, c.flux_guidance, c.flux_quant, self.dev)
+            else:
+                gen = SDOutpainter(c.sd_model, c.sd_steps, c.sd_guidance, c.sd_lightning, self.dev, c.sd_compile)
+            mask_pil = to_pil(sg.gen_mask)
+            t0 = time.time()
+            bar = tqdm(total=n_kf, unit="kf", leave=False)
+            for si in todo_gen:
+                prev = None
+                for j, k in enumerate(kfs[si]):
+                    if os.path.isfile(P(si, k, ".png")):      # retomada: continua a cadeia do ponto salvo
+                        prev = from_pil(Image.open(P(si, k, ".png")), self.dev)
+                        bar.update(1)
+                        continue
+                    init = sg.init(frames[k], prev)
+                    strength = 1.0 if prev is None else c.outpaint_strength
+                    out = gen.fill(to_pil(init), mask_pil, gw, gh, c.sd_prompt, c.sd_negative,
+                                   c.sd_seed + si, strength)
+                    prev = from_pil(out, self.dev)
+                    out.save(P(si, k, ".png"))
+                    bar.update(1)
+            bar.close()
+            gen.unload()
+            print(f"      {(time.time() - t0) / max(n_kf, 1):.1f} s por quadro-chave")
 
-        print("      profundidade dos fundos...")
+        print("      profundidade da periferia...")
         vda = VDA(c.vda_repo, c.encoder, c.vda_ckpt, c.input_size, self.dev, c.fp32, trt=False)
-        for i in tqdm(todo, unit="cena", leave=False):
-            s, e = scenes[i]
-            k = (s + e) // 2
-            img = np.asarray(Image.open(os.path.join(bg_dir, f"{tag}_{i:05d}.png")).convert("RGB"))
-            small_w = min(c.depth_infer_width * 2, g.cw)
-            small_h = _even(small_w * g.ch / g.cw)
-            t = torch.from_numpy(img.copy()).permute(2, 0, 1)[None].float()
-            small = F.interpolate(t, size=(small_h, small_w), mode="area")[0].permute(1, 2, 0).byte().numpy()
-            bd = vda.infer(small[None], float(self.info.fps))[0]
-            a, b = np.percentile(bd, [2, 98])
-            bd = torch.from_numpy(np.clip((bd - a) / max(b - a, 1e-6), 0, 1)).to(self.dev)
-            bd = F.interpolate(bd[None, None], size=(g.ch, g.cw), mode="bilinear", align_corners=False)[0, 0]
-            fr = torch.from_numpy(img.copy()).to(self.dev).permute(2, 0, 1).float()[
-                :, g.y0:g.y0 + g.fh, g.x0:g.x0 + g.fw] / 255
-            fd = self._disp(raw, k, i, fr)
-            bd = cv.align_disp(bd, fd, g)
-            np.save(os.path.join(bg_dir, f"{tag}_{i:05d}_disp.npy"),
-                    F.interpolate(bd[None, None], scale_factor=0.25, mode="area")[0, 0].half().cpu().numpy())
+        for si in tqdm(todo_d, unit="cena", leave=False):
+            imgs = [np.asarray(Image.open(P(si, k, ".png")).convert("RGB")) for k in kfs[si]]
+            ds = vda.infer(np.stack(imgs), 1.0 / max(c.outpaint_every, 1e-3))
+            a, b = np.percentile(ds[:, ::2, ::2], [2, 98])
+            for k, d in zip(kfs[si], ds):
+                bd = torch.from_numpy(np.clip((d - a) / max(b - a, 1e-6), 0, 1)).to(self.dev)
+                fd = sg.project_disp(self._disp(raw, k, si, frames[k]))
+                bd = align_to_frame(bd, fd, sg.frame_mask)
+                np.save(P(si, k, "_disp.npy"), bd.half().cpu().numpy())
         del vda
         torch.cuda.empty_cache()
-        return bg_dir, tag
+        return bg_dir, tag, kfs
 
     # ---------------------------------------------------------------- utilitarios
     def _plan_depth(self, scenes, n):
@@ -238,17 +261,19 @@ class Converter:
         ranges = self.ranges
         starts = [s for s, _ in scenes]
 
-        g = cv.Geometry.build(self.info.w, self.info.h, c.src_fov, c.canvas_fov, c.eye_res, c.mode,
+        gen_mode = c.outpaint in ("sd", "flux")
+        canvas_fov = c.src_fov if gen_mode else c.canvas_fov   # periferia gerada: canvas = so o frame
+        g = cv.Geometry.build(self.info.w, self.info.h, c.src_fov, canvas_fov, c.eye_res, c.mode,
                               c.max_canvas_w)
         fmask = g.frame_mask(self.dev, max(4, int(g.fw * c.feather)), self.dt)
-        print(f"Canvas {g.cw}x{g.ch} (frame {g.fw}x{g.fh}) | FOV {c.src_fov} -> {c.canvas_fov} graus")
+        print(f"Canvas {g.cw}x{g.ch} (frame {g.fw}x{g.fh}) | FOV {c.src_fov} -> {canvas_fov} graus")
 
-        bg_dir = tag = None
-        if c.outpaint in ("sd", "flux"):
-            bg_dir, tag = self.backgrounds(scenes, raw, ranges, g, fmask)
+        bg_dir = tag = kfs = None
+        if gen_mode:
+            bg_dir, tag, kfs = self.backgrounds(scenes, raw)
 
-        proj = Projector(c.mode, c.eye_res, c.canvas_fov if c.canvas_fov > c.src_fov else c.src_fov,
-                         g.cw, g.ch, self.dev, c.falloff, dtype=self.dt)
+        proj = Projector(c.mode, c.eye_res, max(canvas_fov, c.src_fov), g.cw, g.ch, self.dev, c.falloff,
+                         dtype=self.dt)
         eh, ew = proj.out_hw
         ow, oh = (ew * 2, eh) if c.mode == "180" else (ew, eh * 2)
         print(f"[4/4] Render VR{c.mode} {ow}x{oh} -> {c.output}")
@@ -259,7 +284,11 @@ class Converter:
         total = min(n, c.max_frames) if c.max_frames else n
 
         dibr = get_dibr(c.dibr)
-        cur_scene, bg, bg_disp = -1, None, None
+        bgs = None
+        if gen_mode:
+            from .sphere import BgEyes
+            max_disp_eq = c.divergence / 100.0 * (c.eye_res / math.pi) * math.radians(c.src_fov)
+            bgs = BgEyes(bg_dir, tag, eh, ew, dibr, max_disp_eq, c.convergence, c.swap, self.dev, self.dt)
         t0 = time.time()
         rd = Reader(c.input, self.info.w, self.info.h, self.info.fps, hwaccel=c.hwaccel, limit=c.max_frames)
         with torch.inference_mode():
@@ -272,25 +301,14 @@ class Converter:
                                   antialias=g.fw < self.info.w)[0].clamp(0, 1)
                 d = self._disp(raw, min(i, n - 1), si, f).to(self.dt)
 
-                if c.outpaint in ("sd", "flux"):
-                    if si != cur_scene:
-                        from PIL import Image
-                        cur_scene = si
-                        bg = torch.from_numpy(np.asarray(Image.open(
-                            os.path.join(bg_dir, f"{tag}_{si:05d}.png")).convert("RGB")).copy()).to(
-                            self.dev).permute(2, 0, 1).to(self.dt) / 255
-                        bg_disp = torch.from_numpy(np.load(os.path.join(bg_dir, f"{tag}_{si:05d}_disp.npy"))).to(
-                            self.dev)
-                        bg_disp = F.interpolate(bg_disp[None, None].float(), size=(g.ch, g.cw), mode="bilinear",
-                                                align_corners=False)[0, 0].to(self.dt)
-                    canv, cd = cv.with_background(f, d, g, fmask, bg, bg_disp)
-                elif c.outpaint == "ambient":
+                if c.outpaint in ("ambient", "sd", "flux"):
                     canv, cd = cv.ambient(f, d, g, fmask)
                 else:
                     canv, cd = cv.black(f, d, g, fmask)
 
                 eyes = dibr(canv, cd, max_disp, c.convergence, c.swap)
-                out = compose(proj(eyes.to(self.dt)), c.mode)
+                bg = bgs.at(si, kfs[si], i) if bgs is not None else None
+                out = compose(proj(eyes.to(self.dt), bg=bg), c.mode)
                 wr.write(rgb_to_yuv420(out, c.ten_bit))
         code = wr.close()
         if code == 0 and c.output.lower().endswith((".mp4", ".mov")):

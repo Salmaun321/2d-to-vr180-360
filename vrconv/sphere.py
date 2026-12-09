@@ -1,0 +1,135 @@
+"""Periferia gerada por IA direto no equiretangular.
+
+Por que: um canvas plano nao chega a 180 graus (e cobre so ~100 graus na vertical), entao a maior
+parte da meia esfera ficava com a camada ambiente borrada. Aqui o gerador recebe o equiretangular
+inteiro (meia esfera no VR180, esfera inteira no VR360) com o frame projetado no centro e preenche
+todo o resto.
+
+Quadros-chave varias vezes por segundo (--outpaint-every, padrao 0,5 s):
+- o 1o quadro-chave da cena e gerado do zero (strength 1);
+- os seguintes partem do anterior com o frame novo colado no centro (img2img, --outpaint-strength):
+  a periferia acompanha a cena sem "pular";
+- no render, os dois quadros-chave vizinhos sao misturados (transicao suave).
+
+Cada quadro-chave ganha profundidade (VDA rodando na sequencia de quadros-chave da cena, alinhada a
+profundidade do frame) e passa pelo DIBR: a periferia tambem fica em 3D.
+"""
+from __future__ import annotations
+
+import math
+import os
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from .projection import Projector
+
+
+def gen_size(mode: str, mp: float, multiple: int) -> tuple[int, int]:
+    """(largura, altura) do equiretangular gerado: 1:1 no 180, 2:1 no 360."""
+    snap = lambda v: max(multiple, int(round(v / multiple)) * multiple)
+    if mode == "180":
+        s = snap(math.sqrt(mp * 1e6))
+        return s, s
+    h = snap(math.sqrt(mp * 1e6 / 2))
+    return 2 * h, h
+
+
+def keyframes(s: int, e: int, every: int) -> list[int]:
+    ks = list(range(s, e, max(1, every)))
+    if (e - 1) - ks[-1] > every // 2:
+        ks.append(e - 1)
+    return ks
+
+
+def frame_size_for(gw: int, mode: str, src_fov: float, aspect: float) -> tuple[int, int]:
+    """Tamanho do frame que, projetado, tem ~2x a densidade do equiretangular gerado."""
+    span = 180.0 if mode == "180" else 360.0
+    fw = int(2 * gw * src_fov / span) // 2 * 2
+    return max(16, fw), max(16, int(fw / aspect) // 2 * 2)
+
+
+def to_pil(t: torch.Tensor):
+    from PIL import Image
+    a = (t.float().clamp(0, 1) * 255).round().byte()
+    if a.dim() == 3:
+        return Image.fromarray(a.permute(1, 2, 0).cpu().numpy())
+    return Image.fromarray(a.cpu().numpy())
+
+
+def from_pil(img, device) -> torch.Tensor:
+    return torch.from_numpy(np.asarray(img.convert("RGB")).copy()).to(device).permute(2, 0, 1).float() / 255
+
+
+class SphereGen:
+    """Monta a imagem inicial e a mascara do gerador no equiretangular de baixa resolucao."""
+
+    def __init__(self, mode: str, gw: int, gh: int, src_fov: float, fw: int, fh: int, device,
+                 inset: float = 0.03):
+        self.gw, self.gh = gw, gh
+        self.proj = Projector(mode, gh, src_fov, fw, fh, device, feather=0.02, dtype=torch.float32)
+        m = self.proj.mask  # (1,1,gh,gw): 1 dentro do frame
+        r = max(1, int(inset * gw * src_fov / (180.0 if mode == "180" else 360.0)))
+        eroded = -F.max_pool2d(-m, 2 * r + 1, 1, r)          # a mascara do gerador entra um pouco no frame
+        self.gen_mask = F.avg_pool2d(1 - eroded, 5, 1, 2).clamp(0, 1)[0, 0]
+        self.frame_mask = m[0, 0]
+
+    def init(self, frame: torch.Tensor, prev: torch.Tensor | None) -> torch.Tensor:
+        """frame (3,fh,fw) -> (3,gh,gw). Sem `prev`: frame + extensao ambiente; com `prev`: frame sobre o anterior."""
+        if prev is None:
+            return self.proj(frame[None].float())[0]
+        return self.proj(frame[None].float(), bg=prev[None].float())[0]
+
+    def project_disp(self, disp: torch.Tensor) -> torch.Tensor:
+        return self.proj(disp[None, None].float().expand(1, 1, -1, -1))[0, 0]
+
+
+def align_to_frame(bg_disp: torch.Tensor, frame_disp_eq: torch.Tensor, frame_mask: torch.Tensor) -> torch.Tensor:
+    """Escala/deslocamento da disparidade do fundo para casar com a do frame (minimos quadrados)."""
+    sel = frame_mask > 0.9
+    if sel.sum() < 64:
+        return bg_disp
+    a = bg_disp[sel].float()
+    b = frame_disp_eq[sel].float()
+    A = torch.stack((a, torch.ones_like(a)), 1)
+    sol = torch.linalg.lstsq(A, b.unsqueeze(1)).solution.flatten()
+    return (bg_disp.float() * sol[0].clamp(0.2, 5.0) + sol[1]).clamp(0, 1)
+
+
+class BgEyes:
+    """No render: carrega os quadros-chave, aplica o DIBR no fundo e mistura os dois vizinhos."""
+
+    def __init__(self, bg_dir: str, tag: str, eh: int, ew: int, dibr, max_disp: float, conv: float,
+                 swap: bool, device, dtype):
+        self.dir, self.tag = bg_dir, tag
+        self.eh, self.ew = eh, ew
+        self.dibr, self.max_disp, self.conv, self.swap = dibr, max_disp, conv, swap
+        self.dev, self.dt = device, dtype
+        self.cache: dict[tuple[int, int], torch.Tensor] = {}
+
+    def path(self, si: int, k: int, ext: str) -> str:
+        return os.path.join(self.dir, f"{self.tag}_{si:05d}_{k:07d}{ext}")
+
+    def eyes(self, si: int, k: int) -> torch.Tensor:
+        key = (si, k)
+        if key not in self.cache:
+            from PIL import Image
+            img = from_pil(Image.open(self.path(si, k, ".png")), self.dev)
+            img = F.interpolate(img[None], size=(self.eh, self.ew), mode="bicubic", align_corners=False)[0]
+            d = torch.from_numpy(np.load(self.path(si, k, "_disp.npy")).astype(np.float32)).to(self.dev)
+            d = F.interpolate(d[None, None], size=(self.eh, self.ew), mode="bilinear", align_corners=False)[0, 0]
+            e = self.dibr(img.clamp(0, 1), d, self.max_disp, self.conv, self.swap).to(self.dt)
+            if len(self.cache) >= 3:
+                self.cache.pop(next(iter(self.cache)))
+            self.cache[key] = e
+        return self.cache[key]
+
+    def at(self, si: int, kfs: list[int], i: int) -> torch.Tensor:
+        j = max(0, min(len(kfs) - 1, int(np.searchsorted(kfs, i, side="right")) - 1))
+        a = kfs[j]
+        if j + 1 >= len(kfs) or i <= a:
+            return self.eyes(si, a)
+        b = kfs[j + 1]
+        t = (i - a) / (b - a)
+        return self.eyes(si, a) * (1 - t) + self.eyes(si, b) * t

@@ -1,4 +1,7 @@
-"""Outpainting por cena (um fundo por cena, gerado a partir do frame do meio).
+"""Geradores de outpainting (FLUX.1 Fill / SDXL). O uso fica em sphere.py: o fundo e gerado direto
+no equiretangular (meia esfera ou esfera inteira), em quadros-chave varias vezes por segundo.
+
+`generate()` (canvas plano, um fundo por cena) e o modo antigo, mantido so por compatibilidade.
 
 Backends:
 - flux: FLUX.1 Fill [dev] (Black Forest Labs). Muito melhor que o SDXL para expansoes grandes:
@@ -88,6 +91,13 @@ class SDOutpainter:
                         generator=torch.Generator(self.device).manual_seed(seed)).images[0]
         return finish(out, g, frame.device)
 
+    @torch.no_grad()
+    def fill(self, img, mask, w: int, h: int, prompt: str, negative: str, seed: int, strength: float):
+        return self.pipe(prompt=prompt, negative_prompt=negative or None, image=img, mask_image=mask,
+                         width=w, height=h, strength=min(strength, 0.99), num_inference_steps=self.steps,
+                         guidance_scale=self.guidance,
+                         generator=torch.Generator(self.device).manual_seed(seed)).images[0]
+
     def unload(self):
         del self.pipe
         torch.cuda.empty_cache()
@@ -138,6 +148,12 @@ class FluxOutpainter:
                         num_inference_steps=self.steps, guidance_scale=self.guidance, max_sequence_length=512,
                         generator=torch.Generator("cpu").manual_seed(seed)).images[0]
         return finish(out, g, frame.device)
+
+    @torch.no_grad()
+    def fill(self, img, mask, w: int, h: int, prompt: str, negative: str, seed: int, strength: float):
+        return self.pipe(prompt=prompt, image=img, mask_image=mask, width=w, height=h, strength=strength,
+                         num_inference_steps=self.steps, guidance_scale=self.guidance, max_sequence_length=512,
+                         generator=torch.Generator("cpu").manual_seed(seed)).images[0]
 
     def unload(self):
         del self.pipe

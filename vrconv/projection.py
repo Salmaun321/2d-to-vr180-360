@@ -54,17 +54,19 @@ class Projector:
         self.out_hw = (eh, ew)
 
     @torch.no_grad()
-    def __call__(self, eyes: torch.Tensor) -> torch.Tensor:
-        """eyes (2,3,Hc,Wc) -> (2,3,eh,ew)."""
+    def __call__(self, eyes: torch.Tensor, bg: torch.Tensor | None = None) -> torch.Tensor:
+        """eyes (B,C,Hc,Wc) -> (B,C,eh,ew). Fora do canvas: `bg` (B,C,eh,ew) se dado, senao ambiente."""
         b = eyes.shape[0]
         g = self.grid.expand(b, -1, -1, -1).to(eyes.dtype)
         ga = self.grid_amb.expand(b, -1, -1, -1).to(eyes.dtype)
         sharp = F.grid_sample(eyes, g, mode="bilinear", padding_mode="border", align_corners=False)
+        m = self.mask.to(eyes.dtype)
+        if bg is not None:
+            return sharp * m + bg.to(eyes.dtype) * (1 - m)
         small = F.interpolate(eyes, size=(18, 32), mode="area")
         small = F.avg_pool2d(F.pad(small, (1, 1, 1, 1), mode="replicate"), 3, 1)
         amb = F.grid_sample(small, ga, mode="bilinear", padding_mode="border", align_corners=False)
         amb = amb * self.fade.to(eyes.dtype)
-        m = self.mask.to(eyes.dtype)
         return sharp * m + amb * (1 - m)
 
 

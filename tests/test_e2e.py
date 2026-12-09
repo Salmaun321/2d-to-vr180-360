@@ -50,20 +50,24 @@ def probe_frames(path):
 
 
 def test_end_to_end_flux_backend(tmp_path, monkeypatch):
-    """Caminho do --outpaint flux com um gerador falso (devolve a imagem inicial)."""
-    import torch
+    """--outpaint flux com um gerador falso que pinta de vermelho a area mascarada:
+    a periferia do VR180 inteira (nao so uma borda) tem que vir do gerador."""
+    from PIL import Image
     from vrconv import outpaint
 
-    class FakeFlux:
-        multiple = 16
+    calls = []
 
+    class FakeFlux:
         def __init__(self, *a, **k):
             pass
 
-        def generate(self, frame, disp, g, prompt, negative, seed, target_mp=1.5):
-            img, mask, sw, sh = outpaint.prepare(frame, disp, g, target_mp, 16)
-            assert sw % 16 == 0 and sh % 16 == 0 and mask.size == (sw, sh)
-            return outpaint.finish(img, g, frame.device)
+        def fill(self, img, mask, w, h, prompt, negative, seed, strength):
+            assert img.size == (w, h) == mask.size and w % 16 == 0
+            calls.append(strength)
+            a = np.asarray(img).astype(np.float32)
+            m = np.asarray(mask).astype(np.float32)[..., None] / 255
+            red = np.zeros_like(a); red[..., 0] = 255
+            return Image.fromarray((a * (1 - m) + red * m).astype(np.uint8))
 
         def unload(self):
             pass
@@ -75,6 +79,14 @@ def test_end_to_end_flux_backend(tmp_path, monkeypatch):
     monkeypatch.setattr(outpaint, "FluxOutpainter", FakeFlux)
     out = str(tmp_path / "out.mp4")
     cfg = parse([src, "-o", out, "--eye-res", "256", "--no-hwaccel", "--codec", "libx265", "--outpaint", "flux",
-                 "--outpaint-mp", "0.05", "--depth-width", "64", "--depth-infer-width", "160"])
+                 "--outpaint-mp", "0.05", "--depth-width", "64", "--depth-infer-width", "160", "--cq", "10"])
     assert pipeline.Converter(cfg).run() == 0
-    assert any(f.endswith("_disp.npy") for f in os.listdir(os.path.join(tmp_path, "out.vrcache", "bg")))
+    assert calls[0] == 1.0 and all(s < 1.0 for s in calls[1:]) and len(calls) == 5   # 2 s / 0,5 s + ultimo
+    png = str(tmp_path / "f.png")
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", out, "-vf", "select=eq(n\\,12)", "-frames:v", "1", png],
+                   check=True)
+    f = np.asarray(Image.open(png).convert("RGB")).astype(int)   # 512x256, olho esquerdo = 0..255
+    for y, x in [(128, 15), (128, 240), (15, 128), (240, 128), (30, 30)]:   # laterais a 80 graus, polos, canto
+        r, gg, b = f[y, x]
+        assert r > 150 and gg < 90 and b < 90, (y, x, f[y, x])
+    assert abs(f[128, 128] - [255, 0, 0]).sum() > 100      # centro e o video, nao o vermelho

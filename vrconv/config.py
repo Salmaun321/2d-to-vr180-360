@@ -19,7 +19,9 @@ class Config:
     feather: float = 0.03             # costura frame/periferia (fracao da largura do frame)
     falloff: float = 25.0             # graus para a periferia escurecer fora do canvas
     outpaint: str = "ambient"         # none | ambient | sd | flux
-    outpaint_mp: float = 1.5          # megapixels do fundo gerado (antes de ampliar)
+    outpaint_mp: float = 0.6          # megapixels do equiretangular gerado (antes de ampliar)
+    outpaint_every: float = 0.5       # segundos entre quadros-chave da periferia
+    outpaint_strength: float = 0.6    # img2img a partir do quadro-chave anterior (1 = gera do zero)
     # 3D
     divergence: float = 3.0           # paralaxe maxima, % da largura do frame
     convergence: float = 0.0          # 0 = fundo no infinito (recomendado em VR)
@@ -50,7 +52,7 @@ class Config:
     sd_negative: str = "frame, border, text, watermark, people, blurry, distorted"
     sd_seed: int = 1234
     flux_model: str = "black-forest-labs/FLUX.1-Fill-dev"
-    flux_steps: int = 28
+    flux_steps: int = 20
     flux_guidance: float = 30.0
     flux_quant: str = "nf4"           # nf4 (cabe na 4090) | bf16 (offload, mais lento)
     sd_max_scene: int = 0             # >0: quebra cenas longas (novo fundo a cada N frames)
@@ -105,7 +107,10 @@ def parse(argv=None) -> Config:
     a("--prompt", "--sd-prompt", dest="sd_prompt", default=d.sd_prompt, help="descricao do cenario (SD e FLUX)")
     a("--sd-negative", default=d.sd_negative)
     a("--sd-seed", type=int, default=d.sd_seed)
-    a("--outpaint-mp", type=float, default=d.outpaint_mp, help="megapixels do fundo gerado")
+    a("--outpaint-mp", type=float, default=d.outpaint_mp, help="megapixels do equiretangular gerado")
+    a("--outpaint-every", type=float, default=d.outpaint_every, help="segundos entre quadros-chave da periferia")
+    a("--outpaint-strength", type=float, default=d.outpaint_strength,
+      help="0..1: quanto cada quadro-chave muda em relacao ao anterior")
     a("--flux-model", default=d.flux_model)
     a("--flux-steps", type=int, default=d.flux_steps)
     a("--flux-guidance", type=float, default=d.flux_guidance)

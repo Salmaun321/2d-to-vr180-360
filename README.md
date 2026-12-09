@@ -29,7 +29,7 @@ Arraste o vídeo sobre um dos `.bat`:
 | `preview_10s.bat` | VR180, só os primeiros 300 frames: use para calibrar |
 | `convert_vr180.bat` | VR180 5760x2880, periferia ambiente (sem IA) |
 | `convert_vr180_sd.bat` | VR180 com periferia gerada pelo SDXL (um fundo por cena) |
-| `convert_vr180_flux.bat` | VR180 com periferia gerada pelo **FLUX.1 Fill** (melhor qualidade, um fundo por cena) |
+| `convert_vr180_flux.bat` | VR180 com a periferia inteira gerada pelo **FLUX.1 Fill** (melhor qualidade) |
 | `convert_vr360.bat` | VR360 4096x4096 em cima/embaixo (experimental) |
 
 Ou pela linha de comando:
@@ -51,8 +51,10 @@ A saída se chama `filme_180_LR.mp4` / `filme_360_TB.mp4`. DeoVR, HereSphere, Sk
 | `--canvas-fov` | 130 | Até onde vai a periferia gerada. Fora disso, escurece suavemente |
 | `--outpaint none\|ambient\|sd\|flux` | ambient | Periferia preta, ambiente (só bordas esticadas e desfocadas, sem IA), SDXL ou FLUX.1 Fill |
 | `--prompt` | | Descreve o cenário para ajudar o SD/FLUX (ex.: "show ao vivo, palco com luzes") |
-| `--outpaint-mp` | 1.5 | Megapixels do fundo gerado. Mais = mais detalhe e mais lento |
-| `--flux-steps` / `--flux-quant` | 28 / nf4 | Passos do FLUX / quantização (nf4 cabe na 4090) |
+| `--outpaint-mp` | 0.6 | Megapixels do equiretangular gerado (768x768 no 180). Mais = mais detalhe, mais lento |
+| `--outpaint-every` | 0.5 | Segundos entre quadros-chave da periferia. Menos = acompanha melhor o vídeo, mais lento |
+| `--outpaint-strength` | 0.6 | Quanto cada quadro-chave muda em relação ao anterior (1 = gera do zero toda vez) |
+| `--flux-steps` / `--flux-quant` | 20 / nf4 | Passos do FLUX / quantização (nf4 cabe na 4090) |
 | `--no-trt` | | Profundidade em PyTorch puro, sem TensorRT |
 | `--dibr auto\|cuda\|torch` | auto | DIBR em kernel CUDA ou PyTorch |
 | `--divergence` | 3.0 | Força 3D: paralaxe máxima em % da largura do frame |
@@ -74,7 +76,11 @@ O FLUX.1 Fill [dev] tem acesso restrito no Hugging Face. Uma vez só:
 2. Crie um token de leitura em https://huggingface.co/settings/tokens.
 3. Rode `.venv\Scripts\hf auth login` e cole o token.
 
-O primeiro uso baixa ~30 GB. O transformer roda em NF4, e o T5 reveza com ele na GPU (offload), então cabe nos 24 GB. Leva ~15–40 s por cena.
+O primeiro uso baixa ~30 GB. O transformer roda em NF4, e o T5 reveza com ele na GPU (offload), então cabe nos 24 GB.
+
+**Como a periferia é gerada (SD e FLUX):** direto no equiretangular, cobrindo a meia esfera inteira (ou a esfera no 360), com o frame projetado no centro. Gera um quadro-chave a cada `--outpaint-every` segundos: o primeiro da cena do zero, os seguintes em img2img a partir do anterior com o frame novo colado no centro, para a periferia acompanhar a cena sem pular. No render, os dois quadros-chave vizinhos se misturam. Cada quadro-chave ganha profundidade e passa pelo DIBR, então a periferia também fica em 3D.
+
+Custo: um clipe de 4 min a 60 fps com 1 quadro-chave a cada 0,5 s são ~480 gerações. Para ir mais rápido: `--outpaint-every 1` ou `--flux-steps 12`.
 
 ## Aceleração
 
@@ -103,8 +109,8 @@ Os números reais dependem do vídeo; rode `preview_10s.bat` e veja o fps no fim
 
 ## Limitações
 
-- **Fundo SD parado:** em travellings longos, o fundo da cena não acompanha a câmera. Use `--sd-max-scene 120` ou `--outpaint ambient`.
-- **VR360:** a parte de trás é só uma luz ambiente escura. Um vídeo 2D não tem informação para 360° de verdade.
+- **Periferia em baixa resolução:** é gerada em ~0,6 MP e ampliada, então fica mais suave que o centro, de propósito.
+- **VR360:** sem outpaint, a parte de trás é só uma luz ambiente escura. Com SD/FLUX ela é inventada pelo gerador.
 - **Metadados esféricos:** só pelo nome do arquivo (e `stereo_mode` no MKV). Para o YouTube, injete com o Spatial Media Metadata Injector.
 - **VFR:** vídeos com taxa de quadros variável são convertidos para a taxa média.
 

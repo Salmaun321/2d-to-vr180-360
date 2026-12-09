@@ -16,7 +16,11 @@ Conversor **offline** de vídeo 2D para **VR180 SBS** ou **VR360 TB**, em Python
    - **Teto de fps:** `--depth-fps 30`: em vídeo de 60 fps, calcula 1 a cada 2 frames (filtro `select` no ffmpeg) e interpola no render, sem misturar cenas (`_plan_depth`/`_raw_at`).
    - **Normalização:** percentis 2–98 por cena (fixos na cena, sem "respirar") e `--depth-curve`.
    - **Upsample:** guiado pela cor, porte do `kUpsample` do depth3d.
-3. **Fundos gerados** (`outpaint.py`, `--outpaint flux` ou `sd`): um fundo por cena, no frame do meio, em ~1,5 MP (`--outpaint-mp`), iniciado pela extensão ambiente, com a máscara entrando 2% no frame.
+3. **Periferia gerada** (`sphere.py` + `outpaint.py`, `--outpaint flux` ou `sd`): gerada **direto no equiretangular** (meia esfera 1:1 no 180, esfera 2:1 no 360), em ~0,6 MP (`--outpaint-mp`), com o frame projetado no centro e a máscara entrando 3% no frame.
+   - **Por quê:** o canvas plano antigo cobria só ~130°×100° e o resto da esfera ficava borrado (reclamação do usuário: "mais da metade continua borrada").
+   - **Quadros-chave** a cada `--outpaint-every` s (0,5). O 1o da cena tem strength 1; os seguintes são img2img (`--outpaint-strength` 0,6) a partir do anterior com o frame novo colado. Retomada pelos PNGs salvos.
+   - **Profundidade da periferia:** VDA na sequência de quadros-chave da cena, alinhada (mínimos quadrados) à disparidade do frame projetada.
+   - **Render** (`BgEyes`): DIBR no equiretangular do quadro-chave (cache de 3) e mistura linear entre os dois vizinhos. `Projector(..., bg=...)` usa esse fundo fora do frame, e o canvas vira só o frame (`canvas_fov = src_fov`).
    - **FLUX.1 Fill [dev]:** `FluxFillPipeline`, transformer NF4 (bitsandbytes) + `enable_model_cpu_offload`, 28 passos, guidance 30. Modelo com acesso restrito (login no HF).
    - **SDXL inpainting:** strength 0.99. A profundidade do fundo vem do VDA e é alinhada à do frame numa faixa junto à borda (`canvas.align_disp`).
 4. **Render:**
@@ -37,7 +41,7 @@ Conversor **offline** de vídeo 2D para **VR180 SBS** ou **VR360 TB**, em Python
 ## 3b. TensorRT (`trt_vda.py`)
 
 Troca `model.forward` do VDA por uma engine TensorRT FP16 estática (1, 32, 3, H, W), criada sob demanda na 1a janela: export ONNX (opset 17, atenção SDPA) → build FP16 → `third_party/engines/vda_<enc>_trt<versão>_<forma>.engine`. Comparação com o PyTorch na 1a janela; erro relativo > 3% → volta ao PyTorch. O export foi validado aqui com onnxruntime (erro de 2e-6); o build e a execução TensorRT só rodam no PC do usuário.
-- **TensorRT 11** (o pip instala o 11.5): não tem `BuilderFlag.FP16`; as redes são *strongly typed*. O ONNX é exportado sob `torch.autocast` FP16 (precisão mista gravada no grafo, 0,06% de erro vs FP32 no onnxruntime). No TensorRT 10, export FP32 + flag FP16.
+- **TensorRT 11.5** falha no build com `Assertion !stronglyTyped failed` (bug interno na fusão Conv+pointwise). O `requirements.txt` fixa `tensorrt-cu12<11`. O caminho TRT 11 (ONNX exportado sob autocast FP16, rede *strongly typed*) continua no código. No TensorRT 10: export FP32 + flag FP16.
 - O export usa `_Export` (chama `type(model).forward`), porque `model.forward` da instância é o substituto TensorRT (antes dava recursão: `GLOBALS.in_onnx_export must be False`).
 - O `onnxconverter-common` (float16) quebra neste grafo; não usar.
 - Primeira medição no PC (PyTorch, sem TensorRT): profundidade vitl 5,7 fps (11,5 fps do vídeo de 60). Render VR180 5760x2880 com DIBR CUDA: 27,6 fps.
